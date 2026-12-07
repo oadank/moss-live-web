@@ -1112,7 +1112,7 @@ function ribbons(){
   setTimeout(() => { c.innerHTML = ''; }, 5200);
 }
 // ===== 特效音效（纯 WebAudio 合成，不下载音频文件、不花钱、可离线）=====
-const BUILD = '20261207-seoul-v';
+const BUILD = '20261208-seoul-fix';
 let sfxCtx = null;
 function sfxInit(){
   try {
@@ -2340,6 +2340,15 @@ window.PARTY = {
   hideWord(){ const w = $('wshow'); if (w && w.textContent !== '•••••'){ w.dataset.r = w.textContent; w.textContent = '•••••'; return '已隐藏'; } return '没有可隐藏的词'; },
   // 🔴 AI 主持时自己点「猜中了 +1」：加分 + 大屏公布答案 + 撒花（和人工点同一个入口）
   hit(){ return guessHit() ? ('已加一分，大屏已公布答案：' + game.word) : '当前不在你描述我猜'; },
+  // 🔴 换词/换题：AI 调这个才能真正换（2026-12-08 之前它只能瞎猜 PARTY.nextWord，日志里报 not a function 后原地空转）
+  nextWord(){
+    if (!game) return '当前没有进行中的游戏';
+    if (game.type === 'guess'){ ctlGuess(); return '已换新词（大屏已重置，答案保密，别念出来）'; }
+    if (game.type === 'hot'){ ctlHot(); return '已换新热词（大屏已重置，答案保密，别念出来）'; }
+    if (game.type === 'song'){ offSongOne(); return '已换下一题（答案保密，别念出来）'; }
+    if (game.type === 'emoji'){ const e = emojiNext(); sendPageState(); return '已换下一题，屏幕图标是 ' + e + '（答案保密）'; }
+    return '当前游戏「' + game.type + '」没有“换词”这一步';
+  },
   // 🔴 数字炸弹：AI 用代码埋雷/报数（page_cmd 调），页面才会真收窄、真爆炸。绝不靠嘴说数字。
   bombArm(n){ if (!game || game.type !== 'bomb') return '当前不在数字炸弹'; n = Math.round(Number(n)); if (!(n>=1 && n<=100)) return '埋雷要 1~100 的整数'; game.bomb=n; game.lo=1; game.hi=100; game.armed=true; game.playing=true; game.done=false; try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} stat(); bombShow(1,100,'💣 雷已埋好 · 数字保密（只有 AI 和主持人知道）· 开始轮流报数'); sendPageState(); return '雷已埋好（数字保密，别念出来），范围 1~100，请玩家轮流报数'; },
   bombGuess(n){ if (!game || game.type !== 'bomb') return '当前不在数字炸弹'; if (!game.armed) return '还没埋雷：先 page_cmd 执行 PARTY.bombArm(数字)'; n = Math.round(Number(n)); if (!(n>=1 && n<=100)) return '报数要 1~100 的整数'; const r = bombStep(n); if (r.hit){ game.armed=false; game.playing=false; game.done=true; try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} stat(); bombBoom(''); sendPageState(); return '砰！踩中炸弹 ' + game.bomb + '，爆炸了（现在可以公布答案）'; } bombShow(r.lo,r.hi,'刚报 '+n+' · 安全，继续（'+r.lo+' ~ '+r.hi+'）'); try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} sendPageState(); return '报 '+n+' 安全 · 区间收窄到 '+r.lo+' ~ '+r.hi+'，继续'; },

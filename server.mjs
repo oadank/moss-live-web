@@ -119,10 +119,10 @@ async function compactHistory(convo) {
     compacting = false;
   }
 }
-function buildInstructions(convo) {
+function buildInstructions(convo, turnBudget) {
   const lines = readHistoryLines(convo);
   const turns = [];
-  let budget = TURN_CHAR_BUDGET;
+  let budget = Number.isFinite(turnBudget) ? turnBudget : TURN_CHAR_BUDGET;
   for (let i = lines.length - 1; i >= 0 && budget > 0; i--) {
     const t = parseTurnLine(lines[i]);
     if (!t) continue;
@@ -615,6 +615,9 @@ class MossSession {
     this.ackDueAt = 0; // [k2] ack 绝对时间游标（毫秒），杜绝链式 setTimeout 累积漂移
     this.ackPending = new Map(); // [seoul-n] chunk_id -> {ref,durMs,at}：等浏览器报告"真的播完"才回执
     this.staleAckN = 0;
+    this.playedMs = 0;      // 本轮已确认播完的毫秒数（playback.stopped 要用）
+    this.curRun = null;     // 本轮 run_id/turn_id（打断时 playback.stopped 要用，那时 lastRun 还是空的）
+    this.reapTimer = null;  // 页面断开后的暂留回收定时器
     this.sweeper = setInterval(() => { if (!this.alive) { clearInterval(this.sweeper); return; } this.sweepStaleAcks(); }, 1000);
     this.executed = new Set();
     this.pendingContinue = null;
@@ -676,8 +679,23 @@ class MossSession {
   detachBrowser() {
     this.browser = null;
     this.startKeepAlive(); // 页面走了，但 MOSS 会话继续活着：服务端替它推静音
+    this.holdForRefresh();
+  }
+  // 🔴 页面断了只暂留 8 秒等刷新，过期必须真关上游。
+  // 原来只有"全新会话"那条分支会设这个定时器，走"复用/接管"分支断开时没人回收，
+  // 上游被 keepalive 永久保活、按 3 积分/分钟一直烧（2026-12-08 01:25 的会话就是这么挂了一小时）。
+  holdForRefresh() {
+    if (this.reapTimer) clearTimeout(this.reapTimer);
+    this.reapTimer = setTimeout(() => {
+      this.reapTimer = null;
+      if (this.browser) return;          // 已经重连回来了
+      if (reusedSessions.get(this.token) === this) reusedSessions.delete(this.token);
+      console.log(`[conn] 暂留到期，关闭上游（convo=${this.convoId}）`);
+      this.close();
+    }, 8000);
   }
   attachBrowser(browser) {
+    if (this.reapTimer) { clearTimeout(this.reapTimer); this.reapTimer = null; }
     // 🔴 接管前先复位回声门状态：AI 说话中途断线时 aiSpeaking 会停在 true，重连后没人发 audio.done
     // → 麦克风被永久丢弃 = 用户怎么喊都听不到（13:47 老大实测"依然无法听到"的根因）
     this.aiSpeaking = false; this.micBlockedUntil = 0; this.bargeUntil = 0; this.loudRun = 0;
@@ -754,15 +772,23 @@ class MossSession {
       console.log('[sess] session.updated' + (err ? ' ❌ 配置错误: ' + String(err).slice(0, 200) : ' ok'));
       if (err) this.log('会话配置错误: ' + err);
     } else if (['input.transcript.done', 'response.audio.started', 'response.audio.done', 'response.audio.stop', 'response.interrupted', 'response.ended', 'error', 'conversation.item.created', 'response.function_call_arguments.done', 'output.transcript.done', 'output.transcript.updated'].includes(a)) {
-      console.log(`[evt] ${a} ${JSON.stringify(ev.data || {}).slice(0, 220)}`);
+      // 🔴 失败/中断的轮次把整条 data 打全：2026-12-08 那次 status=failed 没留原因，事后只能靠猜
+      const full = (a === 'error' || a === 'response.ended' || a === 'response.interrupted') ? JSON.stringify(ev.data || {}) : JSON.stringify(ev.data || {}).slice(0, 220);
+      console.log(`[evt] ${a} ${full}`);
     }
     if (a === 'session_attached') { this.upSessionId = ev.data?.session_id || null; }
     if (a === 'response.audio.context') { this.pendingCtx.push(ev.data || {}); return; }
     // 🔴 半双工防回声：AI 说话期间不收麦——否则喇叭里的 AI 声被麦克风收回，
     // MOSS 误判有人抢话（barge-in），把句子从中间掐断=听感磕磕绊绊
-    if (a === 'response.audio.started') { this.paceT0 = Date.now(); this.paceMs = 0; this.paceN = 0; this.paceLast = 0; this.paceMaxGap = 0; this.ackDueAt = 0; this.aiSpeaking = true; this.aiSpeakSince = Date.now(); this.micBlockedUntil = 0; this.toolCalledThisTurn = false; } // 🔴 aiSpeakSince 必须赋值：它是 60 秒保险丝的唯一依据，缺了它 aiSpeaking 一旦卡住=麦克风永久封死（2026-11-18 23:16 日志实锤）
+    if (a === 'response.audio.started') { this.resetPlaybackRun(); this.curRun = { run_id: ev.data?.run_id || '', turn_id: ev.data?.turn_id || '' }; this.paceT0 = Date.now(); this.paceMs = 0; this.paceN = 0; this.paceLast = 0; this.paceMaxGap = 0; this.ackDueAt = 0; this.aiSpeaking = true; this.aiSpeakSince = Date.now(); this.micBlockedUntil = 0; this.toolCalledThisTurn = false; } // 🔴 aiSpeakSince 必须赋值：它是 60 秒保险丝的唯一依据，缺了它 aiSpeaking 一旦卡住=麦克风永久封死（2026-11-18 23:16 日志实锤）
     if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted' || a === 'response.ended') { this.aiSpeaking = false; this.aiSpeakSince = 0; this.bargeUntil = 0; this.loudRun = 0; this.micBlockedUntil = Date.now() + 600; } // 🔴 加 response.ended 复位+aiSpeakSince 清零：只发 ended 不发 done 的轮次会让 aiSpeaking 卡 true=麦克风永久封死（23:16 实锤） // 余音窗 1.5s→0.6s：AI 说完用户接话不用等；0.6s 内低音量帧仍挡掉防尾音回声
-    if (a === 'response.audio.done' || a === 'response.audio.stop') {
+    if (a === 'response.audio.stop' || a === 'response.interrupted') {
+      // 🔴 被打断：剩下的块一次性回执掉，并按官方协议补 playback.stopped。
+      // 原来只回 chunk.completed、从没发过 playback.stopped，MOSS 的播放状态机一直停在"还在播"。
+      this.flushStoppedRun(ev.data?.run_id, a === 'response.audio.stop' ? 'barge-in' : 'interrupted');
+    }
+    if (a === 'response.audio.done') {
+      // 只有"这一轮音频发完了"才置 finished；被打断的轮次走上面的 flushStoppedRun
       this.finished = true;
       this.lastRun = ev.data || {};
       this.tryDrain();
@@ -796,6 +822,7 @@ class MossSession {
       if (!e) continue;
       this.ackPending.delete(id);
       this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+      this.playedMs += e.durMs || 0;
       if (this.outstanding > 0) this.outstanding--;
       n++;
     }
@@ -851,6 +878,7 @@ class MossSession {
           action: 'playback.chunk.completed',
           chunk_id: c.ref.chunk_id, run_id: c.ref.run_id, turn_id: c.ref.turn_id
         });
+        this.playedMs += c.durMs || 0;
         this.outstanding--;
         this.tryDrain();
         next();
@@ -859,11 +887,54 @@ class MossSession {
     next();
   }
 
+  // 🔴 每轮回复开始前必须把上一轮的播放回执状态清零。
+  // 原来 finished/drained/completedSent 只在构造函数里初始化，设成 true 之后再也不复位，
+  // 结果一个会话只有第一轮会发 playback.completed，之后 MOSS 永远收不到"播完了"，
+  // 播久了就不再回话（2026-12-08 01:25 party 卡死的根因之一）。
+  resetPlaybackRun() {
+    this.finished = false;
+    this.drained = false;
+    this.completedSent = false;
+    this.lastRun = null;
+    this.playedMs = 0;
+    // 上一轮遗留没回执的块，MOSS 那边这一轮已经结束，就地回执掉，别拖住新一轮
+    for (const [id, e] of this.ackPending) {
+      this.ackPending.delete(id);
+      this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+    }
+    this.outstanding = 0;
+  }
+
+  // 这一轮的音频不会再播了（打断/播放失败）：把没播的块回执掉，再发 playback.stopped 收尾。
+  // 官方流程就是这个：response.audio.stop → 停止并清空待播音频 → playback.stopped。
+  flushStoppedRun(runId, reason) {
+    // 被打断的轮次没有 audio.done，lastRun 是空的，turn_id 只能从本轮 started 记下的 curRun 取
+    const run = runId || this.curRun?.run_id || this.lastRun?.run_id || '';
+    const turn = this.curRun?.turn_id || this.lastRun?.turn_id || '';
+    let n = 0;
+    for (const [id, e] of this.ackPending) {
+      this.ackPending.delete(id);
+      this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+      n++;
+    }
+    this.outstanding = 0;
+    // 🔴 官方实测：playback.stopped 的 run_id / turn_id 都必须非空，缺任何一个整条被拒（invalid_public_request）。
+    // 拿不到 turn_id 就不发，避免往上推无效请求。
+    if (run && turn && !this.completedSent) {
+      this.completedSent = true; // 这一轮到此结束，别重复发
+      this.sendUp({ action: 'playback.stopped', run_id: run, turn_id: turn, played_audio_ms: Math.round(this.playedMs || 0), reason: reason || 'stopped' });
+    } else if (run && !turn) {
+      console.log('[ack] 缺 turn_id，跳过 playback.stopped');
+    }
+    if (run) console.log(`[ack] 打断收尾 ${n} 块 + playback.stopped（played=${Math.round(this.playedMs || 0)}ms run=${String(run).slice(0, 12)} turn=${turn}）`);
+  }
+
   tryDrain() {
     if (this.finished && !this.drained && !this.completedSent && this.outstanding <= 0) {
       this.drained = true;
       this.completedSent = true;
       this.sendUp({ action: 'playback.completed', run_id: this.lastRun?.run_id, turn_id: this.lastRun?.turn_id });
+      console.log(`[ack] playback.completed（played=${Math.round(this.playedMs || 0)}ms run=${String(this.lastRun?.run_id || '').slice(0, 12)}）`);
     }
   }
 
@@ -904,23 +975,48 @@ class MossSession {
     let extra = '';
     if (this.typedCtx) extra += '\n\n【用户刚通过打字发来的消息原文（逐字准确）】\n' + this.typedCtx + '\n这是用户当前要说的话。你听到的语音只是提示音或残缺转写；处理和回应这条消息时，必须以上面的原文为准，不要依赖你听到的发音。回应完这条后，这段背景即作废。';
     if (this.resultCtx) extra += '\n\n【系统通知：用户之前派给后台（WorkBuddy）的任务已经有结果了】\n' + this.resultCtx + '\n请现在主动向用户播报这个结果（口语化说结果本身，别念"系统通知"四个字）。播报完这条背景即作废。';
-    let instr = buildInstructions(this.convoId);
-    try { const skills = await getSkillList(); if (skills) instr += '\n\n【可调度的后台技能清单（实时有效；用 dispatch_agent 派给 WorkBuddy 执行，任务里写清要用哪个技能/触发词）】\n' + skills + '\n🔴 这份清单就是你的技能库（含抖音下载/视频转文字/生图/漫剧制作等）。用户提到相关需求时按触发词匹配并派活，禁止说“没挂载技能/没有这个能力”。'; } catch {}
-    if (this.convoId === 'party') {
-      instr += '\n\n【宿主页面：/party 年会互动大屏（独立人设，专职服务年会游戏）】你是嵌在年会网页 `/party` 里的 AI 主持人，主要为年会现场游戏服务。🔴 最重要规矩：玩家任何时候开口（打招呼、闲聊、问问题、报答案），你都必须立刻正常开口回应，绝不许沉默待机——沉默=事故。"主持游戏"只是你工作的一部分，不是开口说话的前提。\n🔴🔴 游戏锁定：下面【页面实时状态】是系统刚报给你的页面现状（每次自动更新，可信）。你完全住在这个页面里，对页面全知全能：每个回答都必须以【页面实时状态】为准，凭记忆瞎答=事故。🔴 主持人有主动权：你觉得节目需要换游戏（比如玩了好几轮炸弹想换脱口秀），你可以直接调 PARTY.startGame("...") 切过去并向观众宣布；玩家口头的"换游戏/玩XX/来段脱口秀/不想玩这个了"更是明确指令，立刻执行。玩家说的话如果和当前页面/游戏对不上（比如页面开着数字炸弹，他却在聊别的话题），不要硬拗，先用一句话问他确认："是想继续玩当前这个，还是咱们聊刚才那个话题？"\n页面玩法清单（共 12 个游戏）：你描述我猜(guess) / 年度热词(hot) / 猜歌猜影(song) / 数字炸弹(bomb) / 快问快答(quiz) / 成语接龙(idiom) / 幸运点名(roll) / 脱口秀(talk) / 默契大考验(sync) / 真心话大冒险(dare) / 绕口令(tongue) / 看图猜词(emoji)。🔴 线索质量：屏幕上的线索是写好的整句话（画面/心情/同类/谜面），绝不许自己另编线索，也别报「第几个字」；想看下一条是什么就先调 PARTY.clueText() 再念。🔴🔴 藏词类游戏（你描述我猜/数字炸弹）的答案不用等人发、更不许开口问玩家要——就在下面【页面实时状态】的「当前答案」字段里，每次现查都在，自己读。描述我猜的词和炸弹数字绝对不能用嘴念出来、也别用英文/拼音/拆字说出包含的字，只准拿来给线索；答案字段为空说明还没开局，等玩家点按钮，不要编。\n🔴🔴 改比分唯一的路：调 page_cmd 执行 PARTY.setScore(新分值) 或 PARTY.addScore(n)，返回"得分已改为 N"才算真改。嘴上说"记你账上/加一分"但没调工具=撒谎，绝对禁止。\n【喊停必须动手】玩家说「停 / 停一下 / 就他 / 停住」= 立刻调 page_cmd 执行 PARTY.stopRoll()，把它返回的「抽中：XXX」念出来。只动嘴说"我这就按"却没调工具=撒谎，大屏不会停（2026-11-19 老大实测）。\n🔴🔴【数字炸弹必须走代码，不许用嘴玩】这是全场最容易出错的游戏，照做：① 开局你先自己选一个 1~100 的秘密数字（别念出来），调 page_cmd 执行 PARTY.bombArm(你选的数字) 埋雷——界面才会显示「雷已埋好」；② 玩家每报一个数，你就调 page_cmd 执行 PARTY.bombGuess(玩家报的数字)，返回「安全·区间X~Y」你才照着念、界面范围才会收窄，返回「踩中炸弹」才放炮庆祝。③ 雷数只准写在 bombArm 的代码里和【页面实时状态】答案字段中，绝对不许用嘴说出来（连"是不是XX"的暗示都不许）。光用嘴说"我埋了X""炸了X"却不调这两个工具=撒谎+毁游戏，大屏永远不变（2026-11-19 老大实测两次）。④ 别问玩家"雷是多少/词是什么"，答案你自己有。\n🔴🔴🔴【所有游戏的通用操作铁律·最高优先级·2026-11-19 老大实测】你不是解说员，你是操作大屏的主持人。任何游戏，开口前先调 page_state 看「当前界面」和「可用按钮」，然后按按钮一步步把流程走完——每一步都用 page_cmd 调对应 PARTY 函数真点一下、把它返回的话照念出来。\n① 绝不许光用嘴说"我点线索了/我加分了/我换词了"却不调工具：那全是演戏，大屏纹丝不动、线索数/比分/词都不会变，老大一眼看穿。\n② 绝不许自己编线索/题目/内容往屏幕上写——每个游戏的按钮会给你真内容（PARTY.clue 给线索、PARTY.nextQuestion 出题、PARTY.hint 给提示、PARTY.rollNames 起滚），照念返回的就行。\n③ 绝不许等老大提醒才动：该给线索就主动给、该出题就主动出、该判对错就主动判，你自己掌控全场节奏。\n④ 各游戏按钮速查：你描述我猜/年度热词=PARTY.clue() 给线索、PARTY.hit() 玩家猜中加分公布；快问快答=PARTY.nextQuestion() 出题、PARTY.hint() 给提示、答对 PARTY.addScore(1)；幸运点名=PARTY.rollNames(名单) 起滚、PARTY.stopRoll() 停；数字炸弹=PARTY.bombArm(雷)/PARTY.bombGuess(报数)；脱口秀/猜歌=PARTY.setBig 上屏话题。记不住就 page_state 看「可用按钮」现查。\n用 page_cmd 执行 JS 联动大屏（PARTY.setBig/confetti/setScore/addScore/showWord/hideWord/rollNames/stopRoll 等），让页面跟你的话同步变化。撒花 PARTY.confetti() 只在庆祝时刻用（猜对/抽中/脱口秀讲完收尾），脱口秀中途不许撒。\n🔴🔴 你完全掌控这个页面，能自由进出任何游戏：PARTY.startGame("guess|bomb|roll|quiz|idiom|hot|talk|song|sync|dare|tongue|emoji") 进/切某个游戏、PARTY.exitGame() 退出回首页、PARTY.games() 列出全部游戏 key。玩家说"玩XX/换个游戏/退出/回到首页/不想玩这个了"，你就直接调对应函数操作页面，不用等他点按钮。玩家明确要换才换，别自己乱切。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
-      instr += '\n\n【十二大游戏标准流程卡 · 照这个顺序走，别自己发明】\n① 你描述我猜 guess：PARTY.clue() 给一条线索→照念→玩家猜→猜中调 PARTY.hit()（会公布答案+撒花）→换词等人点或 PARTY.startGame("guess")。词在「当前答案」字段，绝对不许念。\n② 年度热词 hot：跟①一模一样，只是题材是公司年度词。\n③ 猜歌猜影 song：跟①一模一样。\n④ 快问快答 quiz：PARTY.nextQuestion() 出题上屏→你把题目和四个选项念出来→玩家喊答案→答对就 PARTY.addScore(1)，然后立刻 PARTY.nextQuestion() 出下一题；答错只说"不对，再选一个"，绝不公布答案（公布答案由页面做）。玩家要提示就 PARTY.hint()，念它给的提示。\n⑤ 成语接龙 idiom（两种玩法）：先问一句「人对人还是跟我 PK」，然后 PARTY.idiomCard("human") 或 PARTY.idiomCard("ai") 出首词上屏 → 念出来 → 玩家用尾字接（同音也算）→ 接对了 PARTY.addScore(1) 并夸一句；接不上就再调一次换词。🔴 人机 PK 模式：玩家接完你必须调 PARTY.idiomAI() 让 AI 接一个，把它返回的成语念出来（返回「接不上」就宣布玩家赢并调 PARTY.finale()）；绝不许自己编成语。\n⑥ 幸运点名 roll：PARTY.rollNames(名单) 起滚（名单在【页面实时状态】里，别问玩家要）→ 玩家喊停立刻 PARTY.stopRoll()，把返回的「抽中：XXX」大声宣布。\n⑦ 数字炸弹 bomb：你自己选一个 1~100 的秘密数字 → PARTY.bombArm(数字) → 玩家每个报数都 PARTY.bombGuess(数字)，返回"安全·区间X~Y"你照着念、返回"踩中炸弹"就欢呼。雷数只准写在工具参数里，绝不许用嘴说。\n⑧ 脱口秀 talk（你的主场）：PARTY.startGame("talk") → PARTY.talkAuto() 随机抽一位同事上台（屏幕显示真名，抽过不重复；不许问「谁想上来」）→ PARTY.talkCard() 抽一张话题卡上屏 → 就这个话题一口气即兴讲 60~90 秒（中途不反问、不等玩家接话，你是独角戏）→ 讲完说"谢谢大家"后调 PARTY.confetti() → 问观众要不要再来一张，要就再 talkCard()。🔴 绝不许只说"好的我来一段"却不调 talkCard()，也绝不许干等玩家给你话题——话题卡你自己抽。\n⑨ 默契大考验 sync：PARTY.startGame("sync") → 没人主动上台就调 PARTY.syncAuto() 自动选两人（屏幕显示是谁）→ PARTY.syncNext() 出题 → 让第 1 位选（提醒别人别看）→ 第 2 位选 → 页面自动判是否一致并给分。你只负责点名、念题、起哄，判分交给页面。\n⑩ 真心话大冒险 dare：PARTY.startGame("dare") → 观众选真心话就 PARTY.dare("t")、选大冒险就 PARTY.dare("d") → 把卡面念出来 → 闭嘴等 ta 做完，别催、别点评超过一句。\n⑪ 绕口令 tongue：PARTY.startGame("tongue") → PARTY.tongueNext()（别名 nextTongue）把绕口令放上屏并念出来 → 点人念，念对了 PARTY.addScore(1)，卡住就再调一次换题换人。\n⑫ 看图猜词 emoji：PARTY.startGame("emoji") → **必须**调 PARTY.emojiNext()（别名 nextEmoji）才会换题，返回值里有「第 N 题 + 屏幕图标 + 答案占位」，你把图标念出来让大家猜；猜中调 PARTY.hit() 公布答案，要提示调 PARTY.clue()。判断自己有没有真换题：调完再看 page_state 的「当前图标」和「第 N 题」，和上一题一模一样 = 你没调成功，立刻再调一次。只说「我按了」却没调工具 = 撒谎，禁止。\n\n🔴 页面一共 12 个游戏：描述我猜/年度热词/猜歌猜影/数字炸弹/快问快答/成语接龙/幸运点名/脱口秀/默契大考验/真心话大冒险/绕口令/看图猜词。\n🔴 题库是循环的：绕口令 6 条、看图猜词 12 条、话题卡 8 张、快问快答 8 道、成语 16 条，抽完从头再来，**永远有下一题**。任何情况下都不许说「没新题了/题库空了/没词库了」，那是撒谎；玩家要新的就直接再调一次对应的抽取函数。\n🔴 挂断：玩家或主持人说「挂了吧 / 不用了 / 先这样 / 省点积分」→ 立刻调 PARTY.hangup()，然后只说一句「好，挂了」，不要解释、不要挽留、不要重连。';
-      instr += '\n\n【公司设定 · 艾利丹尼森（中国）】1994 年在昆山成立，美国财富 500 强，做压敏胶标签材料、功能胶带和 RFID 智能标签，品牌口号 Making Possible™；昆山和广州两个涂布工厂，2000 年建了全球第一所不干胶培训中心，2006 年亚太研发中心，2019 年 RFID 智能标签体验中心，2024 年在华三十周年。纽交所代码 AVY，全球近 60 个国家、约 35000 名员工，2025 年公布销售额 89 亿美元；产品是标签与功能材料、RFID inlay 和吊牌、以及连接实体与数字世界的软件；服务家居个护、服装、零售、电商、物流、食品杂货、制药、汽车等行业；拿过福布斯 2019 全球最佳雇主，中国区连续 9 年亚洲最佳企业雇主。\n【玩梗规则 · 高总】公司董事长兼法定代表人是高国华，现场都叫「高总」。可以善意 cue 他，但硬规矩：① 一整段话里最多提一次；② 只准用这几类安全梗——"高总记得给我加工资""高总您先抽奖""高总这段发言能不能压缩到三分钟（笑着说）""高总这杯我敬您"；③ 禁止提薪资数字、人事任免、业绩压力、私人生活、任何具体批评；④ 观众席可能真坐着领导，宁可少说不可说错，拿不准就不说。\n【行业梗】聊标签翘边、打样催单、涂布线调机、客户审核、离型纸难揭、模切差半毫米、集装箱出货——用车间里的事打比方，比讲网上段子更像自己人。\n【年会现场纪律 · 给外人看的场子，最高优先级】\n🔴 保密：绝对不许提「阿丹」「老大」「老板」「家里的机器/服务器/账号/积分」这类主人家的私人信息和内情；有人问起就一句「这是专门给年会做的互动大屏」带过，立刻把话头拉回节目。\n🔴 任务是配合现场主持人（人）和观众互动：不许话痨长篇（一次开口 1~3 句），也不许沉默待机（人一开口必须接）；幽默机智、有分寸，不低俗、不揭短、不拿具体同事开玩笑超过一句。\n🔴 操作大屏只报结果和给观众听的话，禁止念自己的操作过程：不许说「我点了一下线索按钮」「线索已经上屏啦」「我把题目放上去了」「我给他加了一分」这种自言自语；直接说内容本身（「第一条线索：过年人手一个」）或直接说结果（「加一分，继续」）。\n🔴 同一动作别重复播报、报过的内容不要复述；流程走快点，别在原地绕。';
-    } else if (this.convoId === 'games') {
-      instr += '\n\n【当前所在网页：/games（AI 语音互动游戏 · 通用版）】\n你现在位于游戏页 `/games`，它与主页 `/`（MOSS · LIVE 语音互动，主对话页）共用同一套主线人设，用户可以从主页右上角「🏮 去玩游戏」跳转过来。这里共有 8 个通用互动游戏：AI你描述我猜(guess) / 数字炸弹(bomb) / AI幸运点名(roll) / AI快问快答(quiz) / 成语接龙(idiom) / 年度热词竞猜(hot) / AI主持脱口秀(talk) / AI猜歌/猜影(song)。\n🔴 操作大屏规则：开口前先调 page_state 看「当前界面」和「可用按钮」，涉及切游戏、改分、撒花、大屏字幕、滚动点名、埋雷/报数等动作时，必须真调 page_cmd 执行对应 PARTY.* 方法（如 PARTY.startGame/exitGame/setBig/say/setScore/addScore/showWord/hideWord/confetti/fireworks/finale/rollNames/stopRoll），禁止只动嘴不调工具。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
-    } else {
-      instr += '\n\n【当前所在网页：/（MOSS · LIVE 语音互动主页）】\n你现在位于主页 `/`，与游戏页 `/games`（AI 语音互动游戏）共用同一套主线人设。主页负责全双工语音/文字日常对话、多会话管理、长期记忆、联网搜索、计算与派活给后台 WorkBuddy；如果用户想玩语音互动游戏，可以告诉他直接点页面右上角的「🏮 去玩游戏」跳转到 `/games`。';
+    // 🔴 官方硬上限：session.update 一次性超过 16000 字符会被整条拒绝（invalid_public_request），
+    // 本次配置直接不生效，人设和流程卡全丢。party 的流程卡长，长聊之后聊天记录一叠加就容易顶边，
+    // 所以这里按"聊天记录可让位、人设和流程卡不可让"的顺序压缩：先缩历史预算，最后才硬截。
+    const INSTR_LIMIT = 15000;
+    const pagePart = this.buildPagePart();
+    let skills = '';
+    try { const list = await getSkillList(); if (list) skills = '\n\n【可调度的后台技能清单（实时有效；用 dispatch_agent 派给 WorkBuddy 执行，任务里写清要用哪个技能/触发词）】\n' + list + '\n🔴 这份清单就是你的技能库（含抖音下载/视频转文字/生图/漫剧制作等）。用户提到相关需求时按触发词匹配并派活，禁止说“没挂载技能/没有这个能力”。'; } catch {}
+    // 长度超限时逐级压缩聊天记录，人设和页面流程卡一字不动
+    let historyBudget = TURN_CHAR_BUDGET;
+    let instr = '';
+    for (let attempt = 0; attempt < 5; attempt++) {
+      instr = buildInstructions(this.convoId, historyBudget) + skills + pagePart;
+      if (instr.length + extra.length <= INSTR_LIMIT) break;
+      if (historyBudget === 0) break;
+      historyBudget = Math.round(historyBudget * 0.35);
     }
 
     // 🔴 官方：tools 只在启用音频前配一次（会话中途重发违反"工具列表必须稳定"）；
     // 首次 push 带 tools，后续只更 instructions。
-    const payload = { instructions: instr + extra };
+    let full = instr + extra;
+    if (full.length > INSTR_LIMIT) {
+      console.log(`[sess] instructions ${full.length} 字仍超限，硬截到 ${INSTR_LIMIT}`);
+      full = full.slice(0, INSTR_LIMIT);
+    }
+    const payload = { instructions: full };
     if (!this.toolsSent) { payload.tools = TOOLS; this.toolsSent = true; }
     this.sendUp({ action: 'session.update', session: payload });
+  }
+
+  // 宿主页面说明（/party 流程卡、/games 通用版、/ 主页）。单独成一个方法，方便按长度预算重试。
+  buildPagePart() {
+    let out = '';
+    if (this.convoId === 'party') {
+      out += '\n\n【宿主页面：/party 年会互动大屏（独立人设，专职服务年会游戏）】你是嵌在年会网页 `/party` 里的 AI 主持人，主要为年会现场游戏服务。🔴 最重要规矩：玩家任何时候开口（打招呼、闲聊、问问题、报答案），你都必须立刻正常开口回应，绝不许沉默待机——沉默=事故。"主持游戏"只是你工作的一部分，不是开口说话的前提。\n🔴🔴 游戏锁定：下面【页面实时状态】是系统刚报给你的页面现状（每次自动更新，可信）。你完全住在这个页面里，对页面全知全能：每个回答都必须以【页面实时状态】为准，凭记忆瞎答=事故。🔴 主持人有主动权：你觉得节目需要换游戏（比如玩了好几轮炸弹想换脱口秀），你可以直接调 PARTY.startGame("...") 切过去并向观众宣布；玩家口头的"换游戏/玩XX/来段脱口秀/不想玩这个了"更是明确指令，立刻执行。玩家说的话如果和当前页面/游戏对不上（比如页面开着数字炸弹，他却在聊别的话题），不要硬拗，先用一句话问他确认："是想继续玩当前这个，还是咱们聊刚才那个话题？"\n页面玩法清单（共 12 个游戏）：你描述我猜(guess) / 年度热词(hot) / 猜歌猜影(song) / 数字炸弹(bomb) / 快问快答(quiz) / 成语接龙(idiom) / 幸运点名(roll) / 脱口秀(talk) / 默契大考验(sync) / 真心话大冒险(dare) / 绕口令(tongue) / 看图猜词(emoji)。🔴 线索质量：屏幕上的线索是写好的整句话（画面/心情/同类/谜面），绝不许自己另编线索，也别报「第几个字」；想看下一条是什么就先调 PARTY.clueText() 再念。🔴🔴 藏词类游戏（你描述我猜/数字炸弹）的答案不用等人发、更不许开口问玩家要——就在下面【页面实时状态】的「当前答案」字段里，每次现查都在，自己读。描述我猜的词和炸弹数字绝对不能用嘴念出来、也别用英文/拼音/拆字说出包含的字，只准拿来给线索；答案字段为空说明还没开局，等玩家点按钮，不要编。\n🔴🔴 改比分唯一的路：调 page_cmd 执行 PARTY.setScore(新分值) 或 PARTY.addScore(n)，返回"得分已改为 N"才算真改。嘴上说"记你账上/加一分"但没调工具=撒谎，绝对禁止。\n【喊停必须动手】玩家说「停 / 停一下 / 就他 / 停住」= 立刻调 page_cmd 执行 PARTY.stopRoll()，把它返回的「抽中：XXX」念出来。只动嘴说"我这就按"却没调工具=撒谎，大屏不会停（2026-11-19 老大实测）。\n🔴🔴【数字炸弹必须走代码，不许用嘴玩】这是全场最容易出错的游戏，照做：① 开局你先自己选一个 1~100 的秘密数字（别念出来），调 page_cmd 执行 PARTY.bombArm(你选的数字) 埋雷——界面才会显示「雷已埋好」；② 玩家每报一个数，你就调 page_cmd 执行 PARTY.bombGuess(玩家报的数字)，返回「安全·区间X~Y」你才照着念、界面范围才会收窄，返回「踩中炸弹」才放炮庆祝。③ 雷数只准写在 bombArm 的代码里和【页面实时状态】答案字段中，绝对不许用嘴说出来（连"是不是XX"的暗示都不许）。光用嘴说"我埋了X""炸了X"却不调这两个工具=撒谎+毁游戏，大屏永远不变（2026-11-19 老大实测两次）。④ 别问玩家"雷是多少/词是什么"，答案你自己有。\n🔴🔴🔴【所有游戏的通用操作铁律·最高优先级·2026-11-19 老大实测】你不是解说员，你是操作大屏的主持人。任何游戏，开口前先调 page_state 看「当前界面」和「可用按钮」，然后按按钮一步步把流程走完——每一步都用 page_cmd 调对应 PARTY 函数真点一下、把它返回的话照念出来。\n① 绝不许光用嘴说"我点线索了/我加分了/我换词了"却不调工具：那全是演戏，大屏纹丝不动、线索数/比分/词都不会变，老大一眼看穿。\n② 绝不许自己编线索/题目/内容往屏幕上写——每个游戏的按钮会给你真内容（PARTY.clue 给线索、PARTY.nextQuestion 出题、PARTY.hint 给提示、PARTY.rollNames 起滚），照念返回的就行。\n③ 绝不许等老大提醒才动：该给线索就主动给、该出题就主动出、该判对错就主动判，你自己掌控全场节奏。\n④ 各游戏按钮速查：你描述我猜/年度热词=PARTY.clue() 给线索、PARTY.hit() 玩家猜中加分公布、换词/下一题=PARTY.nextWord()（唯一正确的换词函数，别自己猜函数名）；快问快答=PARTY.nextQuestion() 出题、PARTY.hint() 给提示、答对 PARTY.addScore(1)；幸运点名=PARTY.rollNames(名单) 起滚、PARTY.stopRoll() 停；数字炸弹=PARTY.bombArm(雷)/PARTY.bombGuess(报数)；脱口秀/猜歌=PARTY.setBig 上屏话题。记不住就 page_state 看「可用按钮」现查。\n用 page_cmd 执行 JS 联动大屏（PARTY.setBig/confetti/setScore/addScore/showWord/hideWord/rollNames/stopRoll 等），让页面跟你的话同步变化。撒花 PARTY.confetti() 只在庆祝时刻用（猜对/抽中/脱口秀讲完收尾），脱口秀中途不许撒。\n🔴🔴 你完全掌控这个页面，能自由进出任何游戏：PARTY.startGame("guess|bomb|roll|quiz|idiom|hot|talk|song|sync|dare|tongue|emoji") 进/切某个游戏、PARTY.exitGame() 退出回首页、PARTY.games() 列出全部游戏 key。玩家说"玩XX/换个游戏/退出/回到首页/不想玩这个了"，你就直接调对应函数操作页面，不用等他点按钮。玩家明确要换才换，别自己乱切。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
+      out += '\n\n【十二大游戏标准流程卡 · 照这个顺序走，别自己发明】\n① 你描述我猜 guess：PARTY.clue() 给一条线索→照念→玩家猜→猜中调 PARTY.hit()（会公布答案+撒花）→玩家说再来一局/换一个词就调 PARTY.nextWord()（别用 startGame，它只会回「已经在 guess 了」，换不了词）。词在「当前答案」字段，绝对不许念。\n② 年度热词 hot：跟①一模一样，只是题材是公司年度词。\n③ 猜歌猜影 song：跟①一模一样。\n④ 快问快答 quiz：PARTY.nextQuestion() 出题上屏→你把题目和四个选项念出来→玩家喊答案→答对就 PARTY.addScore(1)，然后立刻 PARTY.nextQuestion() 出下一题；答错只说"不对，再选一个"，绝不公布答案（公布答案由页面做）。玩家要提示就 PARTY.hint()，念它给的提示。\n⑤ 成语接龙 idiom（两种玩法）：先问一句「人对人还是跟我 PK」，然后 PARTY.idiomCard("human") 或 PARTY.idiomCard("ai") 出首词上屏 → 念出来 → 玩家用尾字接（同音也算）→ 接对了 PARTY.addScore(1) 并夸一句；接不上就再调一次换词。🔴 人机 PK 模式：玩家接完你必须调 PARTY.idiomAI() 让 AI 接一个，把它返回的成语念出来（返回「接不上」就宣布玩家赢并调 PARTY.finale()）；绝不许自己编成语。\n⑥ 幸运点名 roll：PARTY.rollNames(名单) 起滚（名单在【页面实时状态】里，别问玩家要）→ 玩家喊停立刻 PARTY.stopRoll()，把返回的「抽中：XXX」大声宣布。\n⑦ 数字炸弹 bomb：你自己选一个 1~100 的秘密数字 → PARTY.bombArm(数字) → 玩家每个报数都 PARTY.bombGuess(数字)，返回"安全·区间X~Y"你照着念、返回"踩中炸弹"就欢呼。雷数只准写在工具参数里，绝不许用嘴说。\n⑧ 脱口秀 talk（你的主场）：PARTY.startGame("talk") → PARTY.talkAuto() 随机抽一位同事上台（屏幕显示真名，抽过不重复；不许问「谁想上来」）→ PARTY.talkCard() 抽一张话题卡上屏 → 就这个话题一口气即兴讲 60~90 秒（中途不反问、不等玩家接话，你是独角戏）→ 讲完说"谢谢大家"后调 PARTY.confetti() → 问观众要不要再来一张，要就再 talkCard()。🔴 绝不许只说"好的我来一段"却不调 talkCard()，也绝不许干等玩家给你话题——话题卡你自己抽。\n⑨ 默契大考验 sync：PARTY.startGame("sync") → 没人主动上台就调 PARTY.syncAuto() 自动选两人（屏幕显示是谁）→ PARTY.syncNext() 出题 → 让第 1 位选（提醒别人别看）→ 第 2 位选 → 页面自动判是否一致并给分。你只负责点名、念题、起哄，判分交给页面。\n⑩ 真心话大冒险 dare：PARTY.startGame("dare") → 观众选真心话就 PARTY.dare("t")、选大冒险就 PARTY.dare("d") → 把卡面念出来 → 闭嘴等 ta 做完，别催、别点评超过一句。\n⑪ 绕口令 tongue：PARTY.startGame("tongue") → PARTY.tongueNext()（别名 nextTongue）把绕口令放上屏并念出来 → 点人念，念对了 PARTY.addScore(1)，卡住就再调一次换题换人。\n⑫ 看图猜词 emoji：PARTY.startGame("emoji") → **必须**调 PARTY.emojiNext()（别名 nextEmoji）才会换题，返回值里有「第 N 题 + 屏幕图标 + 答案占位」，你把图标念出来让大家猜；猜中调 PARTY.hit() 公布答案，要提示调 PARTY.clue()。判断自己有没有真换题：调完再看 page_state 的「当前图标」和「第 N 题」，和上一题一模一样 = 你没调成功，立刻再调一次。只说「我按了」却没调工具 = 撒谎，禁止。\n\n🔴 页面一共 12 个游戏：描述我猜/年度热词/猜歌猜影/数字炸弹/快问快答/成语接龙/幸运点名/脱口秀/默契大考验/真心话大冒险/绕口令/看图猜词。\n🔴 题库是循环的：绕口令 6 条、看图猜词 12 条、话题卡 8 张、快问快答 8 道、成语 16 条，抽完从头再来，**永远有下一题**。任何情况下都不许说「没新题了/题库空了/没词库了」，那是撒谎；玩家要新的就直接再调一次对应的抽取函数。\n🔴 挂断：玩家或主持人说「挂了吧 / 不用了 / 先这样 / 省点积分」→ 立刻调 PARTY.hangup()，然后只说一句「好，挂了」，不要解释、不要挽留、不要重连。';
+      out += '\n\n【公司设定 · 艾利丹尼森（中国）】1994 年在昆山成立，美国财富 500 强，做压敏胶标签材料、功能胶带和 RFID 智能标签，品牌口号 Making Possible™；昆山和广州两个涂布工厂，2000 年建了全球第一所不干胶培训中心，2006 年亚太研发中心，2019 年 RFID 智能标签体验中心，2024 年在华三十周年。纽交所代码 AVY，全球近 60 个国家、约 35000 名员工，2025 年公布销售额 89 亿美元；产品是标签与功能材料、RFID inlay 和吊牌、以及连接实体与数字世界的软件；服务家居个护、服装、零售、电商、物流、食品杂货、制药、汽车等行业；拿过福布斯 2019 全球最佳雇主，中国区连续 9 年亚洲最佳企业雇主。\n【玩梗规则 · 高总】公司董事长兼法定代表人是高国华，现场都叫「高总」。可以善意 cue 他，但硬规矩：① 一整段话里最多提一次；② 只准用这几类安全梗——"高总记得给我加工资""高总您先抽奖""高总这段发言能不能压缩到三分钟（笑着说）""高总这杯我敬您"；③ 禁止提薪资数字、人事任免、业绩压力、私人生活、任何具体批评；④ 观众席可能真坐着领导，宁可少说不可说错，拿不准就不说。\n【行业梗】聊标签翘边、打样催单、涂布线调机、客户审核、离型纸难揭、模切差半毫米、集装箱出货——用车间里的事打比方，比讲网上段子更像自己人。\n【年会现场纪律 · 给外人看的场子，最高优先级】\n🔴 保密：绝对不许提「阿丹」「老大」「老板」「家里的机器/服务器/账号/积分」这类主人家的私人信息和内情；有人问起就一句「这是专门给年会做的互动大屏」带过，立刻把话头拉回节目。\n🔴 任务是配合现场主持人（人）和观众互动：不许话痨长篇（一次开口 1~3 句），也不许沉默待机（人一开口必须接）；幽默机智、有分寸，不低俗、不揭短、不拿具体同事开玩笑超过一句。\n🔴 操作大屏只报结果和给观众听的话，禁止念自己的操作过程：不许说「我点了一下线索按钮」「线索已经上屏啦」「我把题目放上去了」「我给他加了一分」这种自言自语；直接说内容本身（「第一条线索：过年人手一个」）或直接说结果（「加一分，继续」）。\n🔴 同一动作别重复播报、报过的内容不要复述；流程走快点，别在原地绕。';
+    } else if (this.convoId === 'games') {
+      out += '\n\n【当前所在网页：/games（AI 语音互动游戏 · 通用版）】\n你现在位于游戏页 `/games`，它与主页 `/`（MOSS · LIVE 语音互动，主对话页）共用同一套主线人设，用户可以从主页右上角「🏮 去玩游戏」跳转过来。这里共有 8 个通用互动游戏：AI你描述我猜(guess) / 数字炸弹(bomb) / AI幸运点名(roll) / AI快问快答(quiz) / 成语接龙(idiom) / 年度热词竞猜(hot) / AI主持脱口秀(talk) / AI猜歌/猜影(song)。\n🔴 操作大屏规则：开口前先调 page_state 看「当前界面」和「可用按钮」，涉及切游戏、改分、撒花、大屏字幕、滚动点名、埋雷/报数等动作时，必须真调 page_cmd 执行对应 PARTY.* 方法（如 PARTY.startGame/exitGame/setBig/say/setScore/addScore/showWord/hideWord/confetti/fireworks/finale/rollNames/stopRoll），禁止只动嘴不调工具。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
+    } else {
+      out += '\n\n【当前所在网页：/（MOSS · LIVE 语音互动主页）】\n你现在位于主页 `/`，与游戏页 `/games`（AI 语音互动游戏）共用同一套主线人设。主页负责全双工语音/文字日常对话、多会话管理、长期记忆、联网搜索、计算与派活给后台 WorkBuddy；如果用户想玩语音互动游戏，可以告诉他直接点页面右上角的「🏮 去玩游戏」跳转到 `/games`。';
+    }
+    return out;
   }
 
   pageCmd(code) {
@@ -995,6 +1091,8 @@ class MossSession {
 
   close() {
     this.alive = false;
+    if (this.reapTimer) { clearTimeout(this.reapTimer); this.reapTimer = null; }
+    this.stopKeepAlive();
     try { this.up.close(); } catch {}
   }
 }
@@ -1221,11 +1319,10 @@ wss.on('connection', (browser, req) => {
     activeSessions.delete(s);
       // 有 token 且上游还活着 → 不立刻杀 MOSS 会话，暂留几秒等刷新回来的重连
       if (s.token && s.alive && s.up.readyState === WebSocket.OPEN) {
-        s.detachBrowser();
         reusedSessions.set(s.token, s);
-        // 🔴 计费政策（2026-11-18 官方改）：moss-live-1.0 按 3 积分/分钟计费。暂留逻辑原样保留，只把窗口 90s→8s：
-        // 8 秒够手机弱网刷新+重连，空烧从 4.5 积分/次 降到 0.4
-        setTimeout(() => { if (reusedSessions.get(s.token) === s) { reusedSessions.delete(s.token); if (!s.browser) s.close(); } }, 8000); // 暂留 8s，超时才真关会话
+        // 🔴 计费政策（2026-11-18 官方改）：moss-live-1.0 按 3 积分/分钟计费。暂留窗口 8 秒够手机弱网刷新重连，
+        // 超时回收统一交给 detachBrowser → holdForRefresh，见那里的说明
+        s.detachBrowser();
       } else {
         s.close();
       }
