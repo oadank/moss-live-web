@@ -274,6 +274,7 @@ let ws = null, running = false, rcTimer = null, replacedByOther = false, upFatal
 const TOK = localStorage.getItem('moss_tok_party') || (localStorage.setItem('moss_tok_party', String(Date.now().toString(36) + Math.random().toString(36).slice(2, 8))), localStorage.getItem('moss_tok_party'));
 let reconnects = 0;
 let micStream = null, actx = null, pctx = null, analyser = null, node = null, workletURL = null, outGain = null;
+let spkGain = null, spkTimer = null; // [seoul-t] 官方 Speaker 播放链
 let aiSpeaking = false;
 let micSent = 0, framesRx = 0, lastErr = '';
 function reportErr(kind, msg, where){
@@ -343,50 +344,103 @@ async function startMic(){
     class P extends AudioWorkletProcessor{
       constructor(){
         super();
-        this.cap = 48000 * 4; // 4 秒环形缓冲
+        // 20 秒环形缓冲（够一轮最长回复），Int16->Float32 直接入队，零节点创建
+        this.cap = 48000 * 20;
         this.q = new Float32Array(this.cap);
-        this.w = 0; this.p = 0; this.tick = 0; this.playing = false; this.step = 1; this.frames = 0; this.idleAt = 0;
+        this.w = 0; this.p = 0; this.tick = 0;
+        this.playing = false; this.frames = 0;
+        this.gain = 0; this.lastOut = 0;
+        this.underN = 0; this.starveN = 0; this.staleN = 0;
+        this.marks = [];      // 每块音频\"播完的位置\"：{end,cid,run,turn}
+        this.playedOut = [];  // 待上报的已播完 chunk_id
         this.port.onmessage = e => {
           const d = e.data;
-          if (d && d.cmd === 'flush'){ this.p = this.w; this.playing = false; return; } // 打断/挂断：立刻清空
-          const a = new Int16Array(d);
-          for (let i=0;i<a.length;i++){ this.q[this.w % this.cap] = a[i]/32768; this.w++; }
-          // 延迟限幅：积压超 1.2 秒丢最老的立即追上实时（宁可丢一小段，绝不让延迟一直涨）
-          const maxBack = 48000 * 1.2;
-          if (this.w - this.p > maxBack) this.p = this.w - maxBack;
+          if (!d) return;
+          if (d.cmd === 'flush'){
+            this.p = this.w; this.playing = false; this.gain = 0; this.lastOut = 0;
+            // 打断/切换时这些块不会再播了，交出去让主线程告诉服务端"作废"，否则 MOSS 一直等回执会卡住
+            const drop = this.marks.map(m => m.cid).concat(this.playedOut);
+            this.marks = []; this.playedOut = [];
+            if (drop.length) this.port.postMessage({ cmd: 'discarded', ids: drop });
+            return;
+          }
+          if (d.cmd === 'push'){
+            const a = new Int16Array(d.data);
+            const n = a.length;
+            for (let i = 0; i < n; i++){ this.q[this.w % this.cap] = a[i] / 32768; this.w++; }
+            // 🔴 记下这块播完的绝对位置：只有播放游标真正越过它，才算\"播完\"，才允许回执。
+            if (d.cid) this.marks.push({ end: this.w, cid: d.cid, run: d.run || '', turn: d.turn || '' });
+            if (this.marks.length > 4000) this.marks.splice(0, this.marks.length - 4000);
+            return;
+          }
         };
       }
       process(_, outputs){
         const o = outputs[0][0];
-        this.frames += o.length; // 🔴 自己数帧，不用 currentFrame（AudioWorkletGlobalScope 有它，但不赌浏览器实现）
-        const back = this.w - this.p;
-        // 🔴 抖动缓冲（"磕磕绊绊"真根因）：旧逻辑有多少播多少=缓冲永远贴 0，
-        // 公网 burst 到达间隔不匀（实测 back 在 0.00↔0.70 反复跳），一空就断音。
-        // 现在同 WebRTC jitter buffer：先攒够 350ms 才开播，播干就回到"攒"状态。
-        // 🔴 分两档水位（2026-11-19 老大"还是有点卡"）：同一轮 AI 的话中间有 gap，若每次 gap 都重新攒 350ms，
-        // 句间就会一顿一顿。所以：gap <0.5 秒当"同一轮续播"，攒 100ms 就接上；间隔久了才是新一轮，攒 250ms 抗抖动。
+        this.frames += o.length;
+        const gstep = 1 / 1920; // [seoul-q] 40ms @48k 淡入淡出（旧 20ms 太快，强制归零会听成咔嗒）
+
+        // ---------- 起播：攒够 80ms 就开（起播水位小 = 首字延迟小）----------
         if (!this.playing){
-          const sameTurn = this.idleAt && (this.frames - this.idleAt) < 48000 * 0.5;
-          const need = sameTurn ? 4800 : 12000;
-          if (back >= need) this.playing = true;
-          else { o.fill(0); if (++this.tick % 200 === 0) this.port.postMessage({ back: 0 }); return true; }
+          // [seoul-q] 起播水位 2400(50ms)→4800(100ms)：MOSS 一帧就是 100ms，
+          // 只攒 50ms 就开播，下一帧迟一点就又饿死→停→重开，往复就是“一卡一卡”。
+          if (this.w - this.p >= 4800){ this.playing = true; this.starveN = 0; }
+          else {
+            this.gain = this.gain > gstep ? this.gain - gstep : 0;
+            for (let i = 0; i < o.length; i++) o[i] = this.lastOut * this.gain;
+            this.report(1); return true;
+          }
         }
-        if (back <= 2){ this.playing = false; this.idleAt = this.frames; o.fill(0); if (++this.tick % 200 === 0) this.port.postMessage({ back: 0 }); return true; }
-        // 🔴 供流速率补偿：上游每秒下发约 0.98~1.0 秒音频（91ms/帧 × 10.8 帧），长聊不补就会慢慢见底。
-        // 水位 <200ms 放慢 4%、<500ms 放慢 1.5%（听感差不到半个半音，人耳基本无感），过高则略快追回。
-        this.step = back < 14400 ? 0.975 : (back < 24000 ? 0.99 : (back > 43200 ? 1.02 : 1));
-        for (let i=0;i<o.length;i++){
-          if (this.w <= this.p){ o[i] = 0; continue; }
-          const i0 = this.p | 0, fr = this.p - i0;
-          const a0 = this.q[i0 % this.cap], a1 = this.q[(i0 + 1) % this.cap];
-          o[i] = a0 + (a1 - a0) * fr;
-          this.p += this.step;
-          if (this.p > this.w) this.p = this.w;
+
+        for (let i = 0; i < o.length; i++){
+          const avail = this.w - this.p;
+          if (avail <= 0){
+            // ---------- 欠载 ----------
+            // [seoul-q] 🔴 旧写法 o[i]=this.lastOut 保留上一个采样值并乘 gain：这是直流，
+            // 断续时听起来就是“电流/嗡嗡”。改成真空 + 不强制停播（只淡出），
+            // 下一帧到了就在同一个节拍里接着走，不重建。
+            this.underN++; this.starveN++;
+            if (this.gain > 0){ this.gain = this.gain > gstep * 2 ? this.gain - gstep * 2 : 0; }
+            o[i] = 0;
+            this.lastOut = 0;
+            if (this.starveN > 48000) this.playing = false; // 超 1 秒无数据才回待机
+            continue;
+          }
+          this.starveN = 0;
+          // [seoul-s] 🔴🔴 真·杂音根因：旧写法 target = avail > 64 ? 1 : 0，
+          // MOSS 每 88ms 送一块、块尾 avail 只剩几十样本 → target 归 0 → 增益往下掉；
+          // 下一块一到又回 1。每 88ms 一次 40ms 的幅度凹陷 = 老大听到的沙沙/电流声。
+          // 改成：最后 480 样本（10ms）才线性淡出，其余时间恒为 1.0。
+          const target = avail < 480 ? avail / 480 : 1;
+          if (this.gain < target) this.gain = Math.min(target, this.gain + gstep * 4);
+          else if (this.gain > target) this.gain = Math.max(target, this.gain - gstep * 4);
+
+          // 🔴 播放游标严格 +1（原生 1.0 倍速）：不变调、不重采样
+          // 旧版用 1.12~1.45 倍速硬追，等于整段升调 2~6 个半音 → 老大听到的\"电流声/杂音\"。
+          const v = this.q[(this.p % this.cap) | 0] * this.gain;
+          this.lastOut = v; o[i] = v;
+          this.p++;
+
+          // 游标越过哪块的终点，就把哪块标记成\"已播完\"，攒着一起上报
+          while (this.marks.length && this.p >= this.marks[0].end){
+            const m = this.marks.shift();
+            this.playedOut.push(m.cid);
+          }
         }
-        if (++this.tick % 200 === 0) this.port.postMessage({ back: this.w - this.p }); // 约每 0.5 秒回传积压量
+
+        // 病态兜底：积压超 10 秒说明回执链断了，丢弃老数据但不清空播放状态
+        if (this.w - this.p > 48000 * 10) { this.staleN++; this.p = this.w - 9600; }
+
+        if (this.playedOut.length) this.port.postMessage({ cmd: 'played', ids: this.playedOut.splice(0) });
+        this.report(0);
         return true;
       }
+      report(st){
+        if (++this.tick % 30 !== 0) return; // 每 ~80ms 报一次指标
+        this.port.postMessage({ back: this.w - this.p, under: this.underN, jump: 0, skip: this.staleN, st });
+      }
     }
+
     registerProcessor('r',R);
     registerProcessor('p',P);
   `], { type:'text/javascript' }));
@@ -405,28 +459,126 @@ async function startMic(){
     let sum = 0; for (let i=0;i<i16.length;i+=4) sum += i16[i]*i16[i];
     const rms = Math.sqrt(sum/(i16.length/4))/32768;
     vol = rms;
-    if (rms > 0.05) actTouch(); // 有人说话 = 有互动，重置空闲计时
-    // 🔴 本地打断阈值 0.12→0.30：手机外放的 AI 自己声音就能过 0.12，本地一刀切掉播放=“声音很小/听着听着没了”。
-    // 真人大声插话（对着喊）仍能秒断；轻声插话交给服务端回声门判 240ms 后放行
-    if (rms > 0.30 && aiSpeaking) cancelPlayback();
+    if (rms > 0.05) actTouch();
+    // [seoul-q] 🔴🔴 真凶：旧版 rms>0.30 单帧就 cancelPlayback()，手机外放时 AI 自己的声音被麦克风收回来就会触发，
+    // 每次触发把播放缓冲整个清空（p=w）→ 立刻 back=0、under 连涨、重建时又卡一下 = “卡顿+咖嗒声”。
+    // 现在要求：连续 6 帧（~240ms）都超过 0.55（真人对着喊才到），且 3 秒内只能触发一次；轻声插话交给服务端 barge-in。
+    // [seoul-v] 🔴 删掉本地自动打断。官方 demo 完全没有这个逻辑：插话由服务端 barge-in 判。
+    // 本地按音量自动 cancel = 手机外放时 AI 自己的声音收回来就会清缓冲，听感就是"说到一半卡一下"。
+    bargeRun = 0;
   };
   src.connect(node);
 }
 
-// ---------- 播放 48k 下行（常驻 worklet 环形缓冲：零节点创建，越聊也不涨）----------
-let mutedUntil = 0, dropped = 0, pnode = null, backSec = 0, recvRaw = 0;
+// ---------- 播放 48k 下行：完全照官方 browser-demo/js/speaker.js 的做法 ----------
+// 🔴🔴 为什么重写：之前自研 AudioWorklet 环形缓冲，靠 `avail` 算增益、靠 `p++` 追游标，
+// 每块交接处必然产生一次幅度/相位不连续 → 听感"卡一下 + 沙沙/电流"。官方 demo 用的是
+// AudioBufferSourceNode + ctx.currentTime 绝对时间轴排程，块与块之间由音频引擎自己无缝拼接，
+// 从头到尾没有一个自己算的增益包络 → 没有任何可产生杂音的地方。这就是"别人的 demo 很顺"的原因。
+let mutedUntil = 0, dropped = 0, recvRaw = 0;
+let bargeRun = 0, lastBargeAt = 0;
+let clipN = 0, clipTotal = 0, peakMax = 0;
+let pendCid = null, pendRun = '', pendTurn = '';
+
+const LEAD_SECONDS = 0.08;         // 官方值：提前 80ms 排
+// [seoul-v] 🔴 去掉了"积压超 2.5s 就丢块"。实测 MOSS 会以 1.6 倍速突发推（官方 demo 同样如此，
+// 靠客户端缓冲吸收），back 自然涨到 1.7~2s。旧逻辑一到 2.5s 就丢块 = 句子中间突然缺一段 = 卡顿。
+// 官方 speaker.js 从不丢块，只按绝对时间轴一路排下去。这里保留一个极高的病态兜底（12s 才重置）。
+const BACK_RESET_SECONDS = 12;
+let spkNextStart = 0;              // 下一个块应该开始播放的 ctx 时间
+let spkLive = [];                  // 正在播的块 {src, end, cid, run, turn}
+let spkQueue = [];                 // 待排程的块 {pcm:Int16Array, cid, run, turn}
+let backSec = 0;
+
+function pcm16ToFloat(i16){
+  const out = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) out[i] = i16[i] / 32768;
+  return out;
+}
+
+// 把队列里所有块按绝对时间轴排进去（官方 speaker.schedule() 同构）
+function schedulePlayback(){
+  if (!pctx) return;
+  const now = pctx.currentTime;
+  // 落后了就重置起点（官方同款：LEAD_SECONDS 提前量）
+  if (spkNextStart < now + LEAD_SECONDS) spkNextStart = now + LEAD_SECONDS;
+  while (spkQueue.length){
+    // 病态兜底（官方没有，但防页面卡死/长时间后台切回导致排到几分钟后）
+    if (spkNextStart - now > BACK_RESET_SECONDS){ spkNextStart = now + LEAD_SECONDS; }
+    const c = spkQueue.shift();
+    const f = pcm16ToFloat(c.pcm);
+    const buf = pctx.createBuffer(1, Math.max(1, f.length), 48000);
+    buf.getChannelData(0).set(f);
+    const src = pctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(spkGain);
+    const start = spkNextStart;
+    const dur = f.length / 48000;
+    src.start(start);
+    const rec = { src, end: start + dur, cid: c.cid, run: c.run, turn: c.turn, done: false };
+    spkLive.push(rec);
+    spkNextStart = rec.end;
+    src.onended = () => { rec.done = true; };
+  }
+  // 回收已播完的：给服务端回执（官方 speaker.tick() 同构）
+  const played = [];
+  while (spkLive.length && spkLive[0].end <= now){ const r = spkLive.shift(); if (r.cid) played.push(r.cid); }
+  if (played.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.played', ids: played })); } catch {} }
+  // back = 还有多少秒没播
+  backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length-1].end - now) : 0;
+}
+// 官方 tick：10ms 一次推进回执与 back 统计
+function spkTick(){
+  if (!pctx) return;
+  const now = pctx.currentTime;
+  const played = [];
+  while (spkLive.length && spkLive[0].end <= now){ const r = spkLive.shift(); if (r.cid) played.push(r.cid); }
+  if (played.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.played', ids: played })); } catch {} }
+  backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length-1].end - now) : 0;
+}
+
 function onAudioFrame(ab){
   recvRaw++;
-  if (!pctx || !pnode) { dropped++; return; }
-  if (Date.now() < mutedUntil) return; // 🔴 用户点「打 断」后丢弃下行残留，别边听用户边播 AI
+  if (!pctx || !spkGain) { dropped++; return; }
+  try {
+    const i16 = new Int16Array(ab);
+    let c = 0, pk = 0;
+    for (let i = 0; i < i16.length; i++){ const v = i16[i] < 0 ? -i16[i] : i16[i]; if (v > pk) pk = v; if (v >= 32700) c++; }
+    clipN += c; clipTotal += i16.length;
+    if (pk > peakMax) peakMax = pk;
+  } catch {}
+  if (Date.now() < mutedUntil) return;
   framesRx++;
   if (pctx.state === 'suspended') pctx.resume().catch(() => {});
-  try { pnode.port.postMessage(ab, [ab]); } catch { try { pnode.port.postMessage(ab); } catch {} }
+  spkQueue.push({ pcm: new Int16Array(ab), cid: pendCid, run: pendRun, turn: pendTurn });
+  pendCid = null; pendRun = ''; pendTurn = '';
+  schedulePlayback();
 }
-function schedulePlayback(){ /* 已由 worklet 环形缓冲接管，保留空函数避免旧调用报错 */ }
-function cancelPlayback(){
-  if (pnode) { try { pnode.port.postMessage({ cmd: 'flush' }); } catch {} }
-  backSec = 0;
+
+// [seoul-v] 官方 speaker.stopScope()：只停这个 run 的块，别的轮次保留，不碰时间轴其它部分
+function cancelPlayback(runId){
+  if (!runId){
+    // 手动挂断/整页重置：全清
+    for (const r of spkLive){ try { r.src.stop(); } catch {} }
+    const drop = spkLive.map(r => r.cid).filter(Boolean).concat(spkQueue.map(q => q.cid).filter(Boolean));
+    spkLive = []; spkQueue = []; spkNextStart = 0; backSec = 0;
+    if (drop.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.flush', ids: drop })); } catch {} }
+    return;
+  }
+  const now = pctx ? pctx.currentTime : 0;
+  const keep = [], drop = [];
+  for (const r of spkLive){
+    if (r.run !== runId){ keep.push(r); continue; }
+    r.src.onended = null;
+    try { r.src.stop(); } catch {}
+    if (r.cid) drop.push(r.cid);
+  }
+  const qkeep = [];
+  for (const q of spkQueue){ if (q.run === runId){ if (q.cid) drop.push(q.cid); } else qkeep.push(q); }
+  spkLive = keep; spkQueue = qkeep;
+  // 时间轴回退到实际可用的位置：别留一大段空洞
+  spkNextStart = keep.length ? keep[keep.length-1].end : now;
+  if (drop.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.flush', ids: drop })); } catch {} }
 }
 
 // ---------- WS ----------
@@ -468,8 +620,9 @@ function connect(){
         if (e.data instanceof ArrayBuffer){ onAudioFrame(e.data); return; }
         let m; try { m = JSON.parse(e.data); } catch { return; }
         const a = m.action, d = m.data || {};
+        if (a === 'audio.chunk'){ pendCid = m.chunk_id || null; pendRun = m.run_id || ''; pendTurn = m.turn_id || ''; return; }
         if (a === 'response.audio.started'){ mutedUntil = 0; aiSpeaking = true; wst('AI 说话中 · 想插话点「打 断」', 'on'); const bb = $('bargeBtn'); if (bb && running) bb.style.display = ''; }
-        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') cancelPlayback(); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
+        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') cancelPlayback(d.run_id || ''); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
         else if (a === 'input.transcript.done'){ onHeard(d.text || ''); }
         else if (a === 'input.speech.started'){ wst('🎤 听到你在说话…', 'on'); }
         else if (a === 'input.speech.stopped'){ wst('通话中 · 你说它听着', 'on'); }
@@ -621,17 +774,21 @@ async function startAll(){
     pctx = new AudioContext({ sampleRate: 48000 });
     if (pctx.state === 'suspended') await pctx.resume();
     analyser = pctx.createAnalyser(); analyser.fftSize = 256;
-    // 🔴 音量链路：AI 语音源 → analyser(取频谱给光球) → outGain(2.6倍放大+软限幅) → 扬声器。
-    // 之前源只连 analyser 不连 destination，靠 analyser 透传，手机外放音量小；且 MOSS 下行本身电平低。
-    outGain = pctx.createGain(); outGain.gain.value = 2.6;
-    const comp = pctx.createDynamicsCompressor();
-    comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.1;
-    analyser.connect(comp); comp.connect(outGain); outGain.connect(pctx.destination);
-    // 🔴 常驻播放节点：一个 AudioWorkletNode 吃完全部下行（4096 节点→1 个），再连 analyser 让光球跟声音动
-    await pctx.audioWorklet.addModule(workletURL);
-    pnode = new AudioWorkletNode(pctx, 'p');
-    pnode.connect(analyser);
-    pnode.port.onmessage = e => { if (e.data && typeof e.data.back === 'number') backSec = e.data.back / 48000; };
+    // [seoul-k] 🔴🔴 音量交给官方服务端：官方 media.output.configure 有 volume_db（-20~+16 dB），
+    // 是模型输出侧直接增益，不会放大 16bit 量化噪声。
+    // 旧做法（客户端 2.6 倍 + 12:1/-10dB/3ms 硬压缩）会不停"压-放"，把底噪一起抬起来 = 老大听到的"电流声"。
+    // 现在客户端只做 1.0 倍直通 + 极轻限幅兜底（只在超过 -1dB 峰值时压一下，正常语音完全不触发）。
+    // [seoul-q] 🔴 去掉 DynamicsCompressor：阈值 -1dB / 12:1，而 MOSS 下行峰值就在 -1.2dB 附近，
+    // 等于每个重音节都在压-放，人声会有“抽气感”。音量交给服务端 volume_db。
+    outGain = pctx.createGain(); outGain.gain.value = 1.0;
+    analyser.connect(outGain); outGain.connect(pctx.destination);
+    // [seoul-t] 🔴 完全照官方 speaker.js：AudioBufferSourceNode 直连 analyser，
+    // 每块由音频引擎按 ctx.currentTime 精确排程，块间无缝，无自算增益包络。
+    spkGain = pctx.createGain(); spkGain.gain.value = 1.0;
+    spkGain.connect(analyser);
+    spkLive = []; spkQueue = []; spkNextStart = 0;
+    clearInterval(spkTimer);
+    spkTimer = setInterval(spkTick, 10);   // 官方同款 10ms tick，只做回执与统计，不参与发声
     await connect();
     running = true; startTries = 0; reconnects = 0;
     try { localStorage.setItem('moss_live_party', '1'); } catch {}
@@ -641,7 +798,7 @@ async function startAll(){
     clearInterval(perfTimer);
     perfTimer = setInterval(() => {
       if (!running || !ws || ws.readyState !== 1) return;
-      try { ws.send(JSON.stringify({ action:'client.log', msg:'PERF back=' + backSec.toFixed(2) + 's raw=' + recvRaw + ' lines=' + ($('lines') ? $('lines').childElementCount : 0) + ' parts=' + cfParts.length + ' heap=' + (performance.memory ? Math.round(performance.memory.usedJSHeapSize/1048576) : '-') + 'MB sent=' + micSent + ' rx=' + framesRx + ' drop=' + dropped })); } catch {}
+      try { ws.send(JSON.stringify({ action:'client.log', msg:'PERF back=' + backSec.toFixed(2) + 's raw=' + recvRaw + ' lines=' + ($('lines') ? $('lines').childElementCount : 0) + ' parts=' + cfParts.length + ' heap=' + (performance.memory ? Math.round(performance.memory.usedJSHeapSize/1048576) : '-') + 'MB sent=' + micSent + ' rx=' + framesRx + ' drop=' + dropped + ' clip=' + clipN + '/' + clipTotal + ' peak=' + (peakMax/32768).toFixed(3) })); } catch {}
     }, 5000);
   } catch (err){
     lastErr = err.message;
@@ -955,7 +1112,7 @@ function ribbons(){
   setTimeout(() => { c.innerHTML = ''; }, 5200);
 }
 // ===== 特效音效（纯 WebAudio 合成，不下载音频文件、不花钱、可离线）=====
-const BUILD = '20261119a';
+const BUILD = '20261207-seoul-v';
 let sfxCtx = null;
 function sfxInit(){
   try {

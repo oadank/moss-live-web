@@ -612,6 +612,10 @@ class MossSession {
     this.drained = false;
     this.completedSent = false;
     this.playing = false;
+    this.ackDueAt = 0; // [k2] ack 绝对时间游标（毫秒），杜绝链式 setTimeout 累积漂移
+    this.ackPending = new Map(); // [seoul-n] chunk_id -> {ref,durMs,at}：等浏览器报告"真的播完"才回执
+    this.staleAckN = 0;
+    this.sweeper = setInterval(() => { if (!this.alive) { clearInterval(this.sweeper); return; } this.sweepStaleAcks(); }, 1000);
     this.executed = new Set();
     this.pendingContinue = null;
     this.lastRun = null;
@@ -634,6 +638,12 @@ class MossSession {
       console.log(`[conn] upstream open (sessions=${activeSessions.size + 1})`);
       this.sendUp({ action: 'attach_session', memory_scope: 'session', delegation: { type: 'client' } });
       this.sendUp({ action: 'media.mode', binary_protocol: 'tagged-v1' });
+      // [seoul-u] 🔴 官方协议里根本不存在 media.configure / media.output.configure
+      // （SDK 的 public-fields.json 白名单里没有，发了直接被 INVALID_PUBLIC_REQUEST 丢掉，是我们自己造的）。
+      // 官方唯一的下行节流就是 playback.chunk.completed 回执：播完一块才放下一块，速度天然锁 1.0 倍。
+      // 之前用 server 模式让 MOSS 自己推，它按 1.26 倍超速灌（日志 [pace] drift 稳定 +2.01s），
+      // 客户端只能不停丢块 = 卡顿 + 杂音。现在固定官方 client 回执。
+      this.playbackMode = 'client';
       // 🔴 官方示例流程：media.mode 之后要发 mic_state / video.state（2026-11-18 对照官方 Python 示例补上）
       this.sendUp({ action: 'mic_state', enabled: true });
       await this.pushInstructions();
@@ -703,17 +713,23 @@ class MossSession {
       // 丢的帧就是听感上的"断断续续/卡成PPT"。现在改成：有 ctx 就配对上报，没 ctx 也照样转发（只是不上报完成），绝不丢声音。
       const ref = this.pendingCtx.length ? this.pendingCtx.shift() : null;
       if (!ref) this.dropCtxN = (this.dropCtxN || 0) + 1;
+      const nsamp = data.length >> 1; // 下行不带标签，整帧都是 Int16 采样
       if (this.browser && this.browser.readyState === WebSocket.OPEN) {
-        // 官方 demo 语义：下行二进制帧原样转发（浏览器按 48kHz Int16 LE 播放，整帧含标记字节一起读）
+        // [seoul-n] 先发这块的身份证，浏览器播完这块再用 client.played 报回来
+        if (ref) this.sendBrowser({ action: 'audio.chunk', chunk_id: ref.chunk_id, run_id: ref.run_id, turn_id: ref.turn_id, samples: nsamp });
         this.browser.send(data, { binary: true });
         this.framesOut = (this.framesOut || 0) + 1;
         this.foBytes = (this.foBytes || 0) + data.length; this.foN = (this.foN || 0) + 1;
+        this.paceMs = (this.paceMs || 0) + (nsamp / 48000 * 1000); this.paceN = (this.paceN || 0) + 1;
+        { const now = Date.now(); if (this.paceLast) { const gap = now - this.paceLast; if (gap > (this.paceMaxGap || 0)) this.paceMaxGap = gap; } this.paceLast = now; }
+        if (this.paceT0 && this.paceN % 30 === 0) console.log(`[pace] audio=${(this.paceMs/1000).toFixed(2)}s wall=${((Date.now()-this.paceT0)/1000).toFixed(2)}s drift=${((this.paceMs-(Date.now()-this.paceT0))/1000).toFixed(2)}s gapMax=${this.paceMaxGap}ms n=${this.paceN}`); this.paceMaxGap = 0;
         if (this.framesOut === 1 || this.framesOut % 100 === 0) console.log(`[conn] framesOut=${this.framesOut} 均帧长=${(this.foBytes / this.foN / 2 / 48000 * 1000).toFixed(0)}ms 无ctx帧=${this.dropCtxN || 0}`);
       }
-      if (ref) {
+      // [seoul-p] playback=server 时由 MOSS 自己按实时速度确认，不需要我们回执：
+      // 不登记 ackPending（否则一局几小时会无限增长泄漏），也不占用 outstanding。
+      if (ref && this.playbackMode !== 'server') {
         this.outstanding++;
-        this.playQueue.push({ ref, durMs: Math.max(20, ((data.length - 1) / 2 / 48000) * 1000) });
-        this.pump();
+        this.ackPending.set(ref.chunk_id, { ref, durMs: Math.max(20, nsamp / 48000 * 1000), at: Date.now() });
       }
       return;
     }
@@ -744,7 +760,7 @@ class MossSession {
     if (a === 'response.audio.context') { this.pendingCtx.push(ev.data || {}); return; }
     // 🔴 半双工防回声：AI 说话期间不收麦——否则喇叭里的 AI 声被麦克风收回，
     // MOSS 误判有人抢话（barge-in），把句子从中间掐断=听感磕磕绊绊
-    if (a === 'response.audio.started') { this.aiSpeaking = true; this.aiSpeakSince = Date.now(); this.micBlockedUntil = 0; this.toolCalledThisTurn = false; } // 🔴 aiSpeakSince 必须赋值：它是 60 秒保险丝的唯一依据，缺了它 aiSpeaking 一旦卡住=麦克风永久封死（2026-11-18 23:16 日志实锤）
+    if (a === 'response.audio.started') { this.paceT0 = Date.now(); this.paceMs = 0; this.paceN = 0; this.paceLast = 0; this.paceMaxGap = 0; this.ackDueAt = 0; this.aiSpeaking = true; this.aiSpeakSince = Date.now(); this.micBlockedUntil = 0; this.toolCalledThisTurn = false; } // 🔴 aiSpeakSince 必须赋值：它是 60 秒保险丝的唯一依据，缺了它 aiSpeaking 一旦卡住=麦克风永久封死（2026-11-18 23:16 日志实锤）
     if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted' || a === 'response.ended') { this.aiSpeaking = false; this.aiSpeakSince = 0; this.bargeUntil = 0; this.loudRun = 0; this.micBlockedUntil = Date.now() + 600; } // 🔴 加 response.ended 复位+aiSpeakSince 清零：只发 ended 不发 done 的轮次会让 aiSpeaking 卡 true=麦克风永久封死（23:16 实锤） // 余音窗 1.5s→0.6s：AI 说完用户接话不用等；0.6s 内低音量帧仍挡掉防尾音回声
     if (a === 'response.audio.done' || a === 'response.audio.stop') {
       this.finished = true;
@@ -771,12 +787,64 @@ class MossSession {
     this.sendBrowser(ev); // 其余事件透传给页面
   }
 
+  // [seoul-n] 浏览器报来"这些块真的播完了" → 立刻回执给 MOSS
+  onBrowserPlayed(ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
+    let n = 0;
+    for (const id of ids) {
+      const e = this.ackPending.get(id);
+      if (!e) continue;
+      this.ackPending.delete(id);
+      this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+      if (this.outstanding > 0) this.outstanding--;
+      n++;
+    }
+    if (n) this.tryDrain();
+  }
+  // 浏览器说这些块被丢弃（用户打断/切页）→ 直接回执掉，别让 MOSS 死等
+  onBrowserDiscarded(ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
+    let n = 0;
+    for (const id of ids) {
+      const e = this.ackPending.get(id);
+      if (!e) continue;
+      this.ackPending.delete(id);
+      this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+      if (this.outstanding > 0) this.outstanding--;
+      n++;
+    }
+    if (n) { console.log(`[ack] 丢弃回执 ${n} 块`); this.tryDrain(); }
+  }
+  // 兜底：浏览器超时不上报（页面卡死/半路刷新）就替它回执，绝不让 MOSS 卡死在等回执
+  sweepStaleAcks() {
+    const now = Date.now();
+    let n = 0;
+    for (const [id, e] of this.ackPending) {
+      if (now - e.at > e.durMs * 4 + 5000) {
+        this.ackPending.delete(id);
+        this.sendUp({ action: 'playback.chunk.completed', chunk_id: e.ref.chunk_id, run_id: e.ref.run_id, turn_id: e.ref.turn_id });
+        if (this.outstanding > 0) this.outstanding--;
+        n++;
+      }
+    }
+    if (n) { this.staleAckN += n; console.log(`[ack] 兜底回执 ${n} 块（浏览器未上报，累计 ${this.staleAckN}）`); this.tryDrain(); }
+  }
+
   pump() {
     if (this.playing) return;
     this.playing = true;
+    // [k2] 🔴 绝对时间轴回执（本轮卡顿的根因修复）
+    // 旧写法每帧 setTimeout(durMs) 是"链式"的：每次 timer 都多出几毫秒调度误差，
+    // 300 帧就累积 +2.05 秒（旧日志 [pace] drift 实测）。MOSS 发现回执慢了，判定客户端在落后，
+    // 于是把下行灌到 1.05~1.26 倍速 —— 客户端积压追不回来 = 周期性卡顿 + 只能靠熔断硬跳(爆音)。
+    // 现在游标严格按"音频时长之和"对齐真实时间轴，误差不累积，MOSS 稳定 1.0 倍速供流。
     const next = () => {
       const c = this.playQueue.shift();
       if (!c) { this.playing = false; return; }
+      const now = Date.now();
+      if (!this.ackDueAt) this.ackDueAt = now;
+      else this.ackDueAt += c.durMs;
+      if (this.ackDueAt < now) this.ackDueAt = now; // 真落后了就地归零，绝不补发追赶
       setTimeout(() => {
         if (!this.alive) return;
         this.sendUp({
@@ -786,7 +854,7 @@ class MossSession {
         this.outstanding--;
         this.tryDrain();
         next();
-      }, Math.max(0, c.durMs));
+      }, Math.max(0, this.ackDueAt - now));
     };
     next();
   }
@@ -905,6 +973,8 @@ class MossSession {
     }
     if (ev.action === 'client.barge') { this.bargeUntil = Date.now() + 4000; console.log('[conn] 用户主动打断，开 4 秒收麦窗'); return; }
     if (ev.action === 'client.log') { console.log('[client]', String(ev.msg || '').slice(0, 400)); return; }
+    if (ev.action === 'client.played') { this.onBrowserPlayed(ev.ids); return; }
+    if (ev.action === 'client.flush') { this.onBrowserDiscarded(ev.ids); return; }
     if (ev.action === 'client.page.result') { const w = this.cmdWaiters.get(ev.cmdId); if (w) { this.cmdWaiters.delete(ev.cmdId); w(ev); } return; }
     if (ev.action === 'client.ping') this.sendBrowser({ action: 'server.pong' });
     else if (ev.action === 'client.say' && ev.text) {
