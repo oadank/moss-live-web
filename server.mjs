@@ -855,7 +855,7 @@ class MossSession {
     // 🔴 半双工防回声：AI 说话期间不收麦——否则喇叭里的 AI 声被麦克风收回，
     // MOSS 误判有人抢话（barge-in），把句子从中间掐断=听感磕磕绊绊
     if (a === 'response.audio.started') { this.resetPlaybackRun(); this.curRun = { run_id: ev.data?.run_id || '', turn_id: ev.data?.turn_id || '' }; this.paceT0 = Date.now(); this.paceMs = 0; this.paceN = 0; this.paceLast = 0; this.paceMaxGap = 0; this.ackDueAt = 0; this.aiSpeaking = true; this.aiSpeakSince = Date.now(); this.micBlockedUntil = 0; this.toolCalledThisTurn = false; } // 🔴 aiSpeakSince 必须赋值：它是 60 秒保险丝的唯一依据，缺了它 aiSpeaking 一旦卡住=麦克风永久封死（2026-11-18 23:16 日志实锤）
-    if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted' || a === 'response.ended') { this.aiSpeaking = false; this.aiSpeakSince = 0; this.bargeUntil = 0; this.loudRun = 0; this.micBlockedUntil = Date.now() + 600; } // 🔴 加 response.ended 复位+aiSpeakSince 清零：只发 ended 不发 done 的轮次会让 aiSpeaking 卡 true=麦克风永久封死（23:16 实锤） // 余音窗 1.5s→0.6s：AI 说完用户接话不用等；0.6s 内低音量帧仍挡掉防尾音回声
+    if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted' || a === 'response.ended') { this.aiSpeaking = false; this.aiSpeakSince = 0; this.bargeUntil = 0; this.loudRun = 0; this.micBlockedUntil = Date.now() + 600; if (a === 'response.audio.done' || a === 'response.ended') setTimeout(() => this.flushDeferredPush(), 150); } // 🔴 加 response.ended 复位+aiSpeakSince 清零：只发 ended 不发 done 的轮次会让 aiSpeaking 卡 true=麦克风永久封死（23:16 实锤） // 余音窗 1.5s→0.6s：AI 说完用户接话不用等；0.6s 内低音量帧仍挡掉防尾音回声
     if (a === 'response.audio.stop' || a === 'response.interrupted') {
       // 🔴 被打断：剩下的块一次性回执掉，并按官方协议补 playback.stopped。
       // 原来只回 chunk.completed、从没发过 playback.stopped，MOSS 的播放状态机一直停在"还在播"。
@@ -882,7 +882,7 @@ class MossSession {
       for (const call of (ev.data?.response?.output || [])) {
         if (call.type === 'function_call') this.onToolCall(call);
       }
-      if (this.typedCtx || this.resultCtx) { this.typedCtx = null; this.resultCtx = null; this.pushInstructions(); } // 一次性背景，用完即清
+      if (this.typedCtx || this.resultCtx) { this.typedCtx = null; this.resultCtx = null; this.deferPush(); } // 一次性背景，用完即清（走防抖，别在音频流里重推）
     }
     if (a === 'response.function_call_arguments.done') { this.onToolCall(ev.data || ev); return; }
     if (this.injecting && (a === 'input.transcript.done' || a === 'input.transcript.updated' || a === 'input.speech.started' || a === 'input.speech.stopped')) return; // 打字注入的回声不上屏（页面已显示过打字原文，别重复）
@@ -1035,6 +1035,9 @@ class MossSession {
   }
 
   finishTool(callId, output) {
+    // 🔴 工具执行完页面状态多半已变，但这时 AI 正在说话：只标脏，等 audio.done 后合并推一次，
+    // 避免第二次 session.update 把下行音频打断（实测 gapMax 2767ms 就是这么来的）
+    this.pushDirty = true;
     this.pendingContinue = callId;
     this.sendUp({ action: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: output.slice(0, 4000) } });
     setTimeout(() => {
@@ -1043,6 +1046,26 @@ class MossSession {
         this.sendUp({ action: 'response.create', response: { call_ids: [callId] } });
       }
     }, 6000);
+  }
+
+  // 🔴🔴 2026-12-09 根因修复：session.update 重推 instructions 会打断下行音频。
+  // 实测（23:48:53）AI 连续调两次工具（startGame + bombArm）→ 两次 page.state → 两次 pushInstructions，
+  // 下行出现 gapMax=2767ms 断流，用户听到"卡"。改成：
+  //   · AI 正在说话 → 只标脏，等这一轮 audio.done/ended 后再合并推一次；
+  //   · 连续多次变更 → 300ms 防抖合并成一次。
+  deferPush() {
+    this.pushDirty = true;
+    clearTimeout(this.pushTimer);
+    this.pushTimer = setTimeout(() => this.flushDeferredPush(), 300);
+  }
+
+  flushDeferredPush() {
+    clearTimeout(this.pushTimer);
+    this.pushTimer = null;
+    if (!this.pushDirty) return;
+    if (this.aiSpeaking) return;          // 还在说话，等音频结束再推
+    this.pushDirty = false;
+    this.pushInstructions().catch(() => {});
   }
 
   async pushInstructions() {
@@ -1149,7 +1172,7 @@ class MossSession {
     if (ev.action === 'client.page.hello') { this.pageReady = true; return; }
     if (ev.action === 'client.page.state') {
       const s = String(ev.state || '').slice(0, 3500);
-      if (s && s !== this.pageState) { this.pageState = s; this.pushInstructions().catch(() => {}); } // 页面切游戏/比分变了就立刻同步给 AI
+      if (s && s !== this.pageState) { this.pageState = s; this.deferPush(); } // 页面切游戏/比分变了就同步给 AI（AI 说话期间延后，见 deferPush）
       return;
     }
     if (ev.action === 'client.barge') { this.bargeUntil = Date.now() + 4000; console.log('[conn] 用户主动打断，开 4 秒收麦窗'); return; }
