@@ -409,10 +409,28 @@
       schedule();
     }
 
+    // 🔴🔴 2026-12-09 播放端卡顿根因：原来每收到一块就立刻排程，从不蓄水。
+    // 网络抖动 → 队列空 → 下一块只能"现在+160ms"起播，中间那段就是听感的"断一下"。
+    // 实测 back 反复掉到 0.00（01:31-01:34 共 8 次），而音频本身连续。
+    // 改成抖动缓冲：新一轮先攒够 PREBUF 才开播；同轮续播只要没断流就无缝接上。
+    const PREBUF_SECONDS = 0.32;   // 新一轮起播前至少攒 320ms（实测抖动 80~170ms，留 2 倍余量）
+    let started = false;           // 本轮是否已经开播
     function schedule() {
       if (!pctx || pctx.state !== 'running' || !spkGain) return;
       const now = pctx.currentTime;
+      // 还没开播：攒够水再开
+      if (!started) {
+        let queued = 0;
+        for (const q of spkQueue) queued += q.pcm.length / SPEAKER_RATE;
+        queued += spkLive.length ? Math.max(0, spkLive[spkLive.length - 1].end - now) : 0;
+        if (queued < PREBUF_SECONDS) return;   // 继续攒
+        started = true;
+        spkNextStart = now + leadSec;
+      }
       if (spkNextStart < now + leadSec) {
+        // 中途断水：队列已有新数据，就只补到 now+lead 接着排（不整段重排，避免"再等一整段"）；
+        // 队列也空了才算这一轮结束，复位成"待蓄水"。
+        if (spkLive.length === 0 && spkQueue.length === 0) { started = false; return; }
         if (spkLive.length > 0 || spkNextStart > 0) gaps++;
         spkNextStart = now + leadSec;
       }
@@ -460,6 +478,7 @@
       }
       if (played.length) sendJson({ action: 'client.played', ids: played });
       backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length - 1].end - now) : 0;
+      if (!spkLive.length && !spkQueue.length) started = false;
     }
 
     function cancelPlayback(runId, muteMs = 0) {
@@ -570,7 +589,7 @@
       },
       get recording() { return { active: !!recMedia && recMedia.state === 'recording', chunks: recChunks.length, sinceMs: recStartedAt ? Date.now() - recStartedAt : 0 }; },
       resetIdleClock() {
-        if (!spkLive.length && !spkQueue.length) spkNextStart = 0;
+        if (!spkLive.length && !spkQueue.length) { spkNextStart = 0; started = false; }
       },
       get analyser() { return analyser; },
       get pctx() { return pctx; },
