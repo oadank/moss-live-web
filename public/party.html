@@ -266,6 +266,7 @@
 <button class="bt ghost" id="exitTv" onclick="document.body.classList.remove('takeover')">退出全屏</button>
 <button class="bt ghost" id="tvBtn" style="display:none">全屏接管（备用）</button>
 
+<script src="/moss-audio.js?v=1"></script>
 <script>
 const $ = id => document.getElementById(id);
 const CONVO = 'party';
@@ -273,14 +274,26 @@ let ws = null, running = false, rcTimer = null, replacedByOther = false, upFatal
 // 🔴 tok 键必须和主页分开（之前两页共用 moss_tok，同一浏览器双开=两页抢同一个会话，服务端互踢=无限重连）
 const TOK = localStorage.getItem('moss_tok_party') || (localStorage.setItem('moss_tok_party', String(Date.now().toString(36) + Math.random().toString(36).slice(2, 8))), localStorage.getItem('moss_tok_party'));
 let reconnects = 0;
-let micStream = null, actx = null, pctx = null, analyser = null, node = null, workletURL = null, outGain = null;
-let spkGain = null, spkTimer = null; // [seoul-t] 官方 Speaker 播放链
-let aiSpeaking = false;
-let micSent = 0, framesRx = 0, lastErr = '';
+let aiSpeaking = false, vol = 0, lastErr = '';
+const audioMod = MossAudio.createSessionAudio({
+  leadSeconds: 0.16,
+  getWs: () => ws,
+  isRunning: () => running,
+  onMicLevel: v => { vol = v; if (v > 0.05) actTouch(); },
+});
 function reportErr(kind, msg, where){
   const line = kind + ':' + String(msg).slice(0, 160) + (where ? ' @' + where : '');
   try { $('widget').classList.add('open'); tipW(line); } catch(e){}
   try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ action:'client.log', msg: line })); } catch(e){}
+}
+// 关页面时把已录到的分片尽量发出去（sendBeacon 不受 unload 影响）
+function sendCloseRecBeacon(){
+  try {
+    const api = audioMod;
+    if (!api || !api.stopAndUploadRecording) return;
+    // MediaRecorder 还在录：先 requestData 再走上传，交给 fetch keepalive 兜底
+    api.stopAndUploadRecording(CONVO).catch(() => {});
+  } catch {}
 }
 window.onerror = function(msg, src, lineno, colno){ reportErr('脚本错误', msg, String(src||'').split('/').pop() + ':' + lineno + ':' + colno); };
 window.onunhandledrejection = function(e){ reportErr('Promise错误', (e && e.reason && (e.reason.message || e.reason)) || 'unknown'); };
@@ -300,245 +313,7 @@ window.onunhandledrejection = function(e){ reportErr('Promise错误', (e && e.re
     if (!ins[0].label) setTimeout(reload, 4000);
   }).catch(() => {});
 })();
-async function pickMic(){
-  // 🔴 绝不做"反复开关试音"：iOS/安卓先开一关一再开，第二次录音是静音（2026-11-18 手机实测，把好好的链路改坏两次）。
-  // 只在用户手动选过麦克风时用那个 deviceId，否则原样走浏览器默认。
-  const base = { echoCancellation:true, noiseSuppression:true };
-  let saved = '';
-  try { saved = localStorage.getItem('moss_mic_id') || ''; } catch {}
-  if (saved) {
-    try { return await navigator.mediaDevices.getUserMedia({ audio: Object.assign({ deviceId: { exact: saved } }, base) }); }
-    catch { try { localStorage.removeItem('moss_mic_id'); } catch {} }
-  }
-  return navigator.mediaDevices.getUserMedia({ audio: base });
-}
-async function startMic(){
-  micStream = await pickMic();
-  actx = new AudioContext({ sampleRate: 48000 });
-  if (actx.state === 'suspended') await actx.resume();
-  if (!workletURL) workletURL = URL.createObjectURL(new Blob([`
-    class R extends AudioWorkletProcessor{
-      constructor(){ super(); this.ratio = sampleRate/16000; this.acc=0; this.cnt=0; this.pos=0; this.b=[]; }
-      process(inp){
-        const ch = inp[0][0];
-        if (ch){
-          for (let i=0;i<ch.length;i++){
-            // 🔴 降采样必须 ratio 个输入采 1 个输出（48k→16k）。旧写法 pos += ratio / pos -= 1 等于每个采样都输出
-            // = 把 48k 数据贴上 16k 标签推给 MOSS（实测 3.5 秒发 106 帧，正确应为 35 帧），MOSS 听到的是慢 3 倍、低 3 倍的声音，
-            // 一个字都转写不出来（2026-11-18 23:23 实锤：前端 rms=0.38 有真声音、帧全上行、服务端零 input.transcript）
-            this.acc += ch[i]; this.cnt++; this.pos++;
-            if (this.pos >= this.ratio){
-              this.pos = 0;
-              let v = this.acc/this.cnt; this.acc=0; this.cnt=0;
-              if (v > 1) v = 1; else if (v < -1) v = -1;
-              this.b.push(v);
-              if (this.b.length >= 1600){ const o = Int16Array.from(this.b.splice(0,1600).map(x=>x<0?x*0x8000:x*0x7fff)); this.port.postMessage(o.buffer,[o.buffer]); }
-            }
-          }
-        }
-        return true;
-      }
-    }
-    // 🔴 播放 worklet：常驻环形缓冲。旧方案每 100ms 新建一个 AudioBufferSourceNode + 4800 样本的 AudioBuffer，
-    // 聊几分钟就是几千个节点反复创建/销毁/接 analyser，音频线程和 GC 被拖死 = "越聊越卡、声音断续"。
-    class P extends AudioWorkletProcessor{
-      constructor(){
-        super();
-        // 20 秒环形缓冲（够一轮最长回复），Int16->Float32 直接入队，零节点创建
-        this.cap = 48000 * 20;
-        this.q = new Float32Array(this.cap);
-        this.w = 0; this.p = 0; this.tick = 0;
-        this.playing = false; this.frames = 0;
-        this.gain = 0; this.lastOut = 0;
-        this.underN = 0; this.starveN = 0; this.staleN = 0;
-        this.marks = [];      // 每块音频\"播完的位置\"：{end,cid,run,turn}
-        this.playedOut = [];  // 待上报的已播完 chunk_id
-        this.port.onmessage = e => {
-          const d = e.data;
-          if (!d) return;
-          if (d.cmd === 'flush'){
-            this.p = this.w; this.playing = false; this.gain = 0; this.lastOut = 0;
-            // 打断/切换时这些块不会再播了，交出去让主线程告诉服务端"作废"，否则 MOSS 一直等回执会卡住
-            const drop = this.marks.map(m => m.cid).concat(this.playedOut);
-            this.marks = []; this.playedOut = [];
-            if (drop.length) this.port.postMessage({ cmd: 'discarded', ids: drop });
-            return;
-          }
-          if (d.cmd === 'push'){
-            const a = new Int16Array(d.data);
-            const n = a.length;
-            for (let i = 0; i < n; i++){ this.q[this.w % this.cap] = a[i] / 32768; this.w++; }
-            // 🔴 记下这块播完的绝对位置：只有播放游标真正越过它，才算\"播完\"，才允许回执。
-            if (d.cid) this.marks.push({ end: this.w, cid: d.cid, run: d.run || '', turn: d.turn || '' });
-            if (this.marks.length > 4000) this.marks.splice(0, this.marks.length - 4000);
-            return;
-          }
-        };
-      }
-      process(_, outputs){
-        const o = outputs[0][0];
-        this.frames += o.length;
-        const gstep = 1 / 1920; // [seoul-q] 40ms @48k 淡入淡出（旧 20ms 太快，强制归零会听成咔嗒）
-
-        // ---------- 起播：攒够 80ms 就开（起播水位小 = 首字延迟小）----------
-        if (!this.playing){
-          // [seoul-q] 起播水位 2400(50ms)→4800(100ms)：MOSS 一帧就是 100ms，
-          // 只攒 50ms 就开播，下一帧迟一点就又饿死→停→重开，往复就是“一卡一卡”。
-          if (this.w - this.p >= 4800){ this.playing = true; this.starveN = 0; }
-          else {
-            this.gain = this.gain > gstep ? this.gain - gstep : 0;
-            for (let i = 0; i < o.length; i++) o[i] = this.lastOut * this.gain;
-            this.report(1); return true;
-          }
-        }
-
-        for (let i = 0; i < o.length; i++){
-          const avail = this.w - this.p;
-          if (avail <= 0){
-            // ---------- 欠载 ----------
-            // [seoul-q] 🔴 旧写法 o[i]=this.lastOut 保留上一个采样值并乘 gain：这是直流，
-            // 断续时听起来就是“电流/嗡嗡”。改成真空 + 不强制停播（只淡出），
-            // 下一帧到了就在同一个节拍里接着走，不重建。
-            this.underN++; this.starveN++;
-            if (this.gain > 0){ this.gain = this.gain > gstep * 2 ? this.gain - gstep * 2 : 0; }
-            o[i] = 0;
-            this.lastOut = 0;
-            if (this.starveN > 48000) this.playing = false; // 超 1 秒无数据才回待机
-            continue;
-          }
-          this.starveN = 0;
-          // [seoul-s] 🔴🔴 真·杂音根因：旧写法 target = avail > 64 ? 1 : 0，
-          // MOSS 每 88ms 送一块、块尾 avail 只剩几十样本 → target 归 0 → 增益往下掉；
-          // 下一块一到又回 1。每 88ms 一次 40ms 的幅度凹陷 = 老大听到的沙沙/电流声。
-          // 改成：最后 480 样本（10ms）才线性淡出，其余时间恒为 1.0。
-          const target = avail < 480 ? avail / 480 : 1;
-          if (this.gain < target) this.gain = Math.min(target, this.gain + gstep * 4);
-          else if (this.gain > target) this.gain = Math.max(target, this.gain - gstep * 4);
-
-          // 🔴 播放游标严格 +1（原生 1.0 倍速）：不变调、不重采样
-          // 旧版用 1.12~1.45 倍速硬追，等于整段升调 2~6 个半音 → 老大听到的\"电流声/杂音\"。
-          const v = this.q[(this.p % this.cap) | 0] * this.gain;
-          this.lastOut = v; o[i] = v;
-          this.p++;
-
-          // 游标越过哪块的终点，就把哪块标记成\"已播完\"，攒着一起上报
-          while (this.marks.length && this.p >= this.marks[0].end){
-            const m = this.marks.shift();
-            this.playedOut.push(m.cid);
-          }
-        }
-
-        // 病态兜底：积压超 10 秒说明回执链断了，丢弃老数据但不清空播放状态
-        if (this.w - this.p > 48000 * 10) { this.staleN++; this.p = this.w - 9600; }
-
-        if (this.playedOut.length) this.port.postMessage({ cmd: 'played', ids: this.playedOut.splice(0) });
-        this.report(0);
-        return true;
-      }
-      report(st){
-        if (++this.tick % 30 !== 0) return; // 每 ~80ms 报一次指标
-        this.port.postMessage({ back: this.w - this.p, under: this.underN, jump: 0, skip: this.staleN, st });
-      }
-    }
-
-    registerProcessor('r',R);
-    registerProcessor('p',P);
-  `], { type:'text/javascript' }));
-  await actx.audioWorklet.addModule(workletURL);
-  const src = actx.createMediaStreamSource(micStream);
-  node = new AudioWorkletNode(actx, 'r');
-  node.port.onmessage = e => {
-    if (running && ws && ws.readyState === 1){
-      // 🔴 上行必须带 tagged-v1 标签：0x00 = 麦克风 PCM16(16k)。不带标签 MOSS 直接无视（=“说话听不到”）
-      const out = new Uint8Array(e.data.byteLength + 1);
-      out[0] = 0; out.set(new Uint8Array(e.data), 1);
-      ws.send(out.buffer);
-      micSent++;
-    }
-    const i16 = new Int16Array(e.data);
-    let sum = 0; for (let i=0;i<i16.length;i+=4) sum += i16[i]*i16[i];
-    const rms = Math.sqrt(sum/(i16.length/4))/32768;
-    vol = rms;
-    if (rms > 0.05) actTouch();
-    // [seoul-q] 🔴🔴 真凶：旧版 rms>0.30 单帧就 cancelPlayback()，手机外放时 AI 自己的声音被麦克风收回来就会触发，
-    // 每次触发把播放缓冲整个清空（p=w）→ 立刻 back=0、under 连涨、重建时又卡一下 = “卡顿+咖嗒声”。
-    // 现在要求：连续 6 帧（~240ms）都超过 0.55（真人对着喊才到），且 3 秒内只能触发一次；轻声插话交给服务端 barge-in。
-    // [seoul-v] 🔴 删掉本地自动打断。官方 demo 完全没有这个逻辑：插话由服务端 barge-in 判。
-    // 本地按音量自动 cancel = 手机外放时 AI 自己的声音收回来就会清缓冲，听感就是"说到一半卡一下"。
-    bargeRun = 0;
-  };
-  src.connect(node);
-}
-
-// ---------- 播放 48k 下行：完全照官方 browser-demo/js/speaker.js 的做法 ----------
-// 🔴🔴 为什么重写：之前自研 AudioWorklet 环形缓冲，靠 `avail` 算增益、靠 `p++` 追游标，
-// 每块交接处必然产生一次幅度/相位不连续 → 听感"卡一下 + 沙沙/电流"。官方 demo 用的是
-// AudioBufferSourceNode + ctx.currentTime 绝对时间轴排程，块与块之间由音频引擎自己无缝拼接，
-// 从头到尾没有一个自己算的增益包络 → 没有任何可产生杂音的地方。这就是"别人的 demo 很顺"的原因。
-let mutedUntil = 0, dropped = 0, recvRaw = 0;
-let bargeRun = 0, lastBargeAt = 0;
-let clipN = 0, clipTotal = 0, peakMax = 0;
-let pendCid = null, pendRun = '', pendTurn = '';
-
-const LEAD_SECONDS = 0.08;         // 官方值：提前 80ms 排
-// [seoul-v] 🔴 去掉了"积压超 2.5s 就丢块"。实测 MOSS 会以 1.6 倍速突发推（官方 demo 同样如此，
-// 靠客户端缓冲吸收），back 自然涨到 1.7~2s。旧逻辑一到 2.5s 就丢块 = 句子中间突然缺一段 = 卡顿。
-// 官方 speaker.js 从不丢块，只按绝对时间轴一路排下去。这里保留一个极高的病态兜底（12s 才重置）。
-const BACK_RESET_SECONDS = 12;
-let spkNextStart = 0;              // 下一个块应该开始播放的 ctx 时间
-let spkLive = [];                  // 正在播的块 {src, end, cid, run, turn}
-let spkQueue = [];                 // 待排程的块 {pcm:Int16Array, cid, run, turn}
-let backSec = 0;
-
-function pcm16ToFloat(i16){
-  const out = new Float32Array(i16.length);
-  for (let i = 0; i < i16.length; i++) out[i] = i16[i] / 32768;
-  return out;
-}
-
-// 把队列里所有块按绝对时间轴排进去（官方 speaker.schedule() 同构）
-function schedulePlayback(){
-  if (!pctx) return;
-  const now = pctx.currentTime;
-  // 落后了就重置起点（官方同款：LEAD_SECONDS 提前量）
-  if (spkNextStart < now + LEAD_SECONDS) spkNextStart = now + LEAD_SECONDS;
-  while (spkQueue.length){
-    // 病态兜底（官方没有，但防页面卡死/长时间后台切回导致排到几分钟后）
-    if (spkNextStart - now > BACK_RESET_SECONDS){ spkNextStart = now + LEAD_SECONDS; }
-    const c = spkQueue.shift();
-    const f = pcm16ToFloat(c.pcm);
-    const buf = pctx.createBuffer(1, Math.max(1, f.length), 48000);
-    buf.getChannelData(0).set(f);
-    const src = pctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(spkGain);
-    const start = spkNextStart;
-    const dur = f.length / 48000;
-    src.start(start);
-    const rec = { src, end: start + dur, cid: c.cid, run: c.run, turn: c.turn, done: false };
-    if (window.__pcmOn && c.cid){
-      for (let i = window.__pcmLog.length - 1; i >= 0; i--){ if (window.__pcmLog[i].cid === c.cid && !window.__pcmLog[i].playAt){ window.__pcmLog[i].playAt = start; break; } }
-    }
-    spkLive.push(rec);
-    spkNextStart = rec.end;
-    src.onended = () => { rec.done = true; };
-  }
-  // 回收已播完的：给服务端回执（官方 speaker.tick() 同构）
-  const played = [];
-  while (spkLive.length && spkLive[0].end <= now){ const r = spkLive.shift(); if (r.cid) played.push(r.cid); }
-  if (played.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.played', ids: played })); } catch {} }
-  // back = 还有多少秒没播
-  backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length-1].end - now) : 0;
-}
-// 官方 tick：10ms 一次推进回执与 back 统计
-function spkTick(){
-  if (!pctx) return;
-  const now = pctx.currentTime;
-  const played = [];
-  while (spkLive.length && spkLive[0].end <= now){ const r = spkLive.shift(); if (r.cid) played.push(r.cid); }
-  if (played.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.played', ids: played })); } catch {} }
-  backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length-1].end - now) : 0;
-}
+// ---------- 音频：统一走 MossAudio 官方同构链路（MicFramer 20ms + Speaker + 10.5kHz 低通）----------
 
 // 🔴🔴 下行 PCM 取证（2026-12-08 给 MOSS 官方定位爆音用）：
 // 官方要求"爆音点附近、送入播放器前的原始下行 PCM + 对应 chunk_id"。
@@ -547,7 +322,7 @@ function spkTick(){
 window.__pcmLog = [];
 window.__pcmOn = false;
 window.__pcmMark = '';
-window.__pcmStart = (mark) => { window.__pcmLog = []; window.__pcmOn = true; window.__pcmMark = String(mark || ''); window.__pcmT0 = (pctx ? pctx.currentTime : 0); return 'recording'; };
+window.__pcmStart = (mark) => { window.__pcmLog = []; window.__pcmOn = true; window.__pcmMark = String(mark || ''); window.__pcmT0 = (audioMod.pctx ? audioMod.pctx.currentTime : 0); return 'recording'; };
 window.__pcmStop = () => { window.__pcmOn = false; return window.__pcmLog.length; };
 // 找相邻样本强跳变：同一块内 + 跨块接缝都查
 window.__pcmScan = (jumpThreshold) => {
@@ -598,51 +373,7 @@ window.__pcmList = () => window.__pcmLog.map(c => ({
   samples: c.s.length, durMs: +(c.s.length/48).toFixed(1)
 }));
 
-function onAudioFrame(ab){
-  recvRaw++;
-  if (!pctx || !spkGain) { dropped++; return; }
-  try {
-    const i16 = new Int16Array(ab);
-    let c = 0, pk = 0;
-    for (let i = 0; i < i16.length; i++){ const v = i16[i] < 0 ? -i16[i] : i16[i]; if (v > pk) pk = v; if (v >= 32700) c++; }
-    clipN += c; clipTotal += i16.length;
-    if (pk > peakMax) peakMax = pk;
-  } catch {}
-  if (Date.now() < mutedUntil) return;
-  framesRx++;
-  if (pctx.state === 'suspended') pctx.resume().catch(() => {});
-  const pcmCopy = new Int16Array(ab);
-  if (window.__pcmOn) window.__pcmLog.push({ s: pcmCopy.slice(), cid: pendCid, run: pendRun, turn: pendTurn, recvAt: (pctx ? pctx.currentTime : 0), playAt: 0 });
-  spkQueue.push({ pcm: pcmCopy, cid: pendCid, run: pendRun, turn: pendTurn });
-  pendCid = null; pendRun = ''; pendTurn = '';
-  schedulePlayback();
-}
-
-// [seoul-v] 官方 speaker.stopScope()：只停这个 run 的块，别的轮次保留，不碰时间轴其它部分
-function cancelPlayback(runId){
-  if (!runId){
-    // 手动挂断/整页重置：全清
-    for (const r of spkLive){ try { r.src.stop(); } catch {} }
-    const drop = spkLive.map(r => r.cid).filter(Boolean).concat(spkQueue.map(q => q.cid).filter(Boolean));
-    spkLive = []; spkQueue = []; spkNextStart = 0; backSec = 0;
-    if (drop.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.flush', ids: drop })); } catch {} }
-    return;
-  }
-  const now = pctx ? pctx.currentTime : 0;
-  const keep = [], drop = [];
-  for (const r of spkLive){
-    if (r.run !== runId){ keep.push(r); continue; }
-    r.src.onended = null;
-    try { r.src.stop(); } catch {}
-    if (r.cid) drop.push(r.cid);
-  }
-  const qkeep = [];
-  for (const q of spkQueue){ if (q.run === runId){ if (q.cid) drop.push(q.cid); } else qkeep.push(q); }
-  spkLive = keep; spkQueue = qkeep;
-  // 时间轴回退到实际可用的位置：别留一大段空洞
-  spkNextStart = keep.length ? keep[keep.length-1].end : now;
-  if (drop.length && ws && ws.readyState === 1){ try { ws.send(JSON.stringify({ action:'client.flush', ids: drop })); } catch {} }
-}
+function cancelPlayback(runId, muteMs){ audioMod.cancelPlayback(runId, muteMs); }
 
 // ---------- WS ----------
 function connect(){
@@ -671,26 +402,24 @@ function connect(){
       // 🔴 必须限次数：之前无上限重连 + 双开同 tok 互踢 = 重连风暴（12:39 日志实锤连上 1~3 秒就断、无限循环）
       if (reconnects++ >= 5) { stopAll(); wst('连接断开 · 已停止重试'); tipW('连接反复失败，已停止重连。点「开 始」手动重试'); return; }
       running = false;
-      try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
-      try { actx && actx.close(); } catch {}
-      try { pctx && pctx.close(); } catch {}
-      ws = null; micStream = null; actx = null; pctx = null; analyser = null;
+      audioMod.stop();
+      ws = null;
       wst('连接断开 · 自动重连…', 'on'); tipW('连接断开，2 秒后自动重连…');
       clearTimeout(rcTimer); rcTimer = setTimeout(startAll, 2000); // 🔴 定时器存全局，挂断时必须清，否则点挂断 2 秒后又自己活过来
     };
     ws.onmessage = e => {
       try {
-        if (e.data instanceof ArrayBuffer){ onAudioFrame(e.data); return; }
+        if (e.data instanceof ArrayBuffer){ audioMod.onAudioFrame(e.data); return; }
         let m; try { m = JSON.parse(e.data); } catch { return; }
         const a = m.action, d = m.data || {};
-        if (a === 'audio.chunk'){ pendCid = m.chunk_id || null; pendRun = m.run_id || ''; pendTurn = m.turn_id || ''; return; }
-        if (a === 'response.audio.started'){ mutedUntil = 0; aiSpeaking = true; wst('AI 说话中 · 想插话点「打 断」', 'on'); const bb = $('bargeBtn'); if (bb && running) bb.style.display = ''; }
-        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') cancelPlayback(d.run_id || ''); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
+        if (a === 'audio.chunk'){ audioMod.onChunkMeta(m); return; }
+        if (a === 'response.audio.started'){ aiSpeaking = true; audioMod.onRunStarted(d.run_id || ''); if (pendingReveal) pendingReveal.run(); wst('AI 说话中 · 想插话点「打 断」', 'on'); const bb = $('bargeBtn'); if (bb && running) bb.style.display = ''; }
+        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') audioMod.cancelPlayback(d.run_id || ''); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
         else if (a === 'input.transcript.done'){ onHeard(d.text || ''); }
         else if (a === 'input.speech.started'){ wst('🎤 听到你在说话…', 'on'); }
         else if (a === 'input.speech.stopped'){ wst('通话中 · 你说它听着', 'on'); }
         else if (a === 'output.transcript.done'){ onAiSay(d.text || ''); }
-        else if (a === 'response.ended'){ /* worklet 环形缓冲自带积压限幅，无需重置时钟 */ }
+        else if (a === 'response.ended'){ audioMod.resetIdleClock(); }
         else if (a === 'server.upstream.fatal'){ upFatal = d.http || -1; }
         else if (a === 'server.replaced'){ replacedByOther = true; tipW('检测到另一个窗口接管了 AI，本页自动让位'); }
         else if (a === 'server.upstream.closed'){
@@ -702,9 +431,11 @@ function connect(){
         else if (a === 'server.typed.error'){ tipW('语音合成失败：' + (d.msg || '') + '（' + (d.text || '') + '）——再点一次发送试试'); }
         else if (a === 'server.page.cmd'){
           let out = '', ok = true;
-          const code = m.code || d.code; // 🔴 服务端把 code 放消息顶层（不在 data 里），之前读 d.code 恒 undefined → 恒回 "ok"，AI 拿不到页面任何真实状态（11-18 日志实锤）
+          const code = m.code || d.code;
+          inPageCmd = true;
           try { out = Function('"use strict";return (' + code + ')')(); if (out === undefined) out = 'ok'; }
           catch (err){ ok = false; out = err.message; }
+          finally { inPageCmd = false; }
           try { ws.send(JSON.stringify({ action:'client.page.result', cmdId: m.cmdId, ok, result: String(out).slice(0, 1500) })); } catch {}
         }
       } catch (err){ reportErr('消息处理异常', err.message, a || ''); }
@@ -765,6 +496,23 @@ function pickBombNumber(t){
   for (const w of cn){ const v = cn2num(w); if (!isNaN(v) && v >= 1 && v <= 100) return v; }
   return null;
 }
+// 声画同步揭晓引擎：AI 调工具公布结果时，先切聚光悬念态，等 AI 首帧音频到达（或最多 2s 兜底）再翻牌放烟花，绝不提前剧透
+let pendingReveal = null, inPageCmd = false;
+function flushPendingReveal(){
+  if (pendingReveal){ clearTimeout(pendingReveal.timer); pendingReveal = null; }
+}
+function syncReveal(suspenseHtml, renderFn){
+  flushPendingReveal();
+  if (!running || !inPageCmd){ renderFn(); return; }
+  if (suspenseHtml) big(suspenseHtml);
+  const run = () => {
+    if (!pendingReveal || pendingReveal.run !== run) return;
+    clearTimeout(pendingReveal.timer);
+    pendingReveal = null;
+    renderFn();
+  };
+  pendingReveal = { run, timer: setTimeout(run, 2000) };
+}
 function onHeard(t){
   if (!t) return;
   // 🔴 丢掉非中英文的 ASR 噪声：MOSS 把杂音转成印地语/阿拉伯语（实测冒出「बस ज़िन्दगी」这种乱码气泡）
@@ -772,16 +520,18 @@ function onHeard(t){
     try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ action:'client.log', msg:'DROP 非中文转写「' + String(t).slice(0,30) + '」' })); } catch (e) {}
     return;
   }
-  // 🔴 数字炸弹：区间和爆炸由前端按玩家报的数直接算，不等 AI 文本
+  // 🔴 数字炸弹：语音在线时由 AI 调用 PARTY.bombGuess() 单源裁判，避免前端抢跑导致重复判数；仅离线单机模式走本地识别
   if (game && game.type === 'bomb' && game.playing){
     say('u', '（玩家发言中…）');
-    const n = pickBombNumber(t);
-    try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ action:'client.log', msg:'BOMB 听到「' + String(t).slice(0,40) + '」→ 报数 ' + n })); } catch (e) {}
-    if (n == null) return;
-    const r = bombStep(n);
-    if (r.hit){ game.playing = false; bombBoom('砰！爆炸了'); return; }
-    bombShow(r.lo, r.hi);
-    sendPageState();
+    if (!running){
+      const n = pickBombNumber(t);
+      if (n != null){
+        const r = bombStep(n);
+        if (r.hit){ game.playing = false; bombBoom('砰！爆炸了'); return; }
+        bombShow(r.lo, r.hi);
+        sendPageState();
+      }
+    }
     return;
   }
   const secret = game && game.type === 'guess' && game.playing;
@@ -813,6 +563,10 @@ async function keepAwakeOn(){
 }
 function keepAwakeOff(){ try { wakeLock && wakeLock.release(); } catch {} wakeLock = null; try { silentAudio && silentAudio.pause(); } catch {} }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && running) keepAwakeOn(); });
+// 🔴 关页面/刷新时抢救录音：用 sendBeacon 保证请求发得出去
+window.addEventListener('pagehide', () => {
+  try { if (running) { const st = audioMod.recording; if (st && st.active && st.chunks) sendCloseRecBeacon(); } } catch {}
+});
 
 // ---------- 挂件控制 ----------
 let tipLast = '', tipAt = 0;
@@ -832,38 +586,21 @@ async function startAll(){
   $('wBtn').disabled = true;
   try {
     wst('请求麦克风…'); tipW('请求麦克风权限…');
-    await startMic();
+    await audioMod.start();
     wst('连接服务…'); tipW('连接语音服务…');
-    pctx = new AudioContext({ sampleRate: 48000 });
-    if (pctx.state === 'suspended') await pctx.resume();
-    analyser = pctx.createAnalyser(); analyser.fftSize = 256;
-    // [seoul-k] 🔴🔴 音量交给官方服务端：官方 media.output.configure 有 volume_db（-20~+16 dB），
-    // 是模型输出侧直接增益，不会放大 16bit 量化噪声。
-    // 旧做法（客户端 2.6 倍 + 12:1/-10dB/3ms 硬压缩）会不停"压-放"，把底噪一起抬起来 = 老大听到的"电流声"。
-    // 现在客户端只做 1.0 倍直通 + 极轻限幅兜底（只在超过 -1dB 峰值时压一下，正常语音完全不触发）。
-    // [seoul-q] 🔴 去掉 DynamicsCompressor：阈值 -1dB / 12:1，而 MOSS 下行峰值就在 -1.2dB 附近，
-    // 等于每个重音节都在压-放，人声会有“抽气感”。音量交给服务端 volume_db。
-    outGain = pctx.createGain(); outGain.gain.value = 1.0;
-    analyser.connect(outGain); outGain.connect(pctx.destination);
-    // [seoul-t] 🔴 完全照官方 speaker.js：AudioBufferSourceNode 直连 analyser，
-    // 每块由音频引擎按 ctx.currentTime 精确排程，块间无缝，无自算增益包络。
-    spkGain = pctx.createGain(); spkGain.gain.value = 1.0;
-    spkGain.connect(analyser);
-    spkLive = []; spkQueue = []; spkNextStart = 0;
-    clearInterval(spkTimer);
-    spkTimer = setInterval(spkTick, 10);   // 官方同款 10ms tick，只做回执与统计，不参与发声
     await connect();
     running = true; startTries = 0; reconnects = 0;
     try { localStorage.setItem('moss_live_party', '1'); } catch {}
     keepAwakeOn();
-    $('wBtn').textContent = '挂 断'; wst('通话中 · 你说它听着', 'on'); tipW('语音已接通，直接说话吧'); try { ws.send(JSON.stringify({ action:'client.log', msg:'MICPROBE ' + (window.__micProbe||'?') + ' track=' + ((micStream.getAudioTracks()[0]||{}).label||'?') })); setTimeout(() => { try { ws && ws.readyState === 1 && ws.send(JSON.stringify({ action:'client.log', msg:'VOLSTATS rms=' + (typeof vol==='number'?vol.toFixed(5):'?') + ' sent=' + micSent })); } catch {} }, 3500); } catch {}
+    $('wBtn').textContent = '挂 断'; wst('通话中 · 你说它听着', 'on'); tipW('语音已接通，直接说话吧'); try { const ms = audioMod.micStream; ws.send(JSON.stringify({ action:'client.log', msg:'MICPROBE ' + (window.__micProbe||'?') + ' track=' + ((ms && ms.getAudioTracks()[0]||{}).label||'?') })); setTimeout(() => { try { const mt = audioMod.getMetrics(); ws && ws.readyState === 1 && ws.send(JSON.stringify({ action:'client.log', msg:'VOLSTATS rms=' + (typeof vol==='number'?vol.toFixed(5):'?') + ' sent=' + mt.micSent })); } catch {} }, 3500); } catch {}
     // 🔴 运行指标 5 秒一次（治"越聊越卡"必须看趋势）：back=播放缓冲积压秒数（应稳定 0.1~0.5，一路涨=卡）、lines=挂件 DOM 条数、parts=烟花粒子、heap=JS 堆
     clearInterval(perfTimer);
     perfTimer = setInterval(() => {
       if (!running || !ws || ws.readyState !== 1) return;
-      try { ws.send(JSON.stringify({ action:'client.log', msg:'PERF back=' + backSec.toFixed(2) + 's raw=' + recvRaw + ' lines=' + ($('lines') ? $('lines').childElementCount : 0) + ' parts=' + cfParts.length + ' heap=' + (performance.memory ? Math.round(performance.memory.usedJSHeapSize/1048576) : '-') + 'MB sent=' + micSent + ' rx=' + framesRx + ' drop=' + dropped + ' clip=' + clipN + '/' + clipTotal + ' peak=' + (peakMax/32768).toFixed(3) })); } catch {}
+      try { const mt = audioMod.getMetrics(); ws.send(JSON.stringify({ action:'client.log', msg:'PERF back=' + mt.backSec.toFixed(2) + 's raw=' + mt.recvRaw + ' lines=' + ($('lines') ? $('lines').childElementCount : 0) + ' parts=' + cfParts.length + ' heap=' + (performance.memory ? Math.round(performance.memory.usedJSHeapSize/1048576) : '-') + 'MB sent=' + mt.micSent + ' rx=' + mt.framesRx + ' drop=' + mt.dropped + ' clip=' + mt.clipN + '/' + mt.clipTotal + ' peak=' + (mt.peakMax/32768).toFixed(3) })); } catch {}
     }, 5000);
   } catch (err){
+    audioMod.stop();
     lastErr = err.message;
     if (startTries < 1){ startTries++; wst('连接失败，自动重试…'); tipW('连接失败，1.5 秒后自动重试…'); starting = false; clearTimeout(rcTimer); rcTimer = setTimeout(startAll, 1500); return; }
     startTries = 0; wst('出错'); tipW('出错：' + err.message + '（常见：麦克风权限被拒/无麦克风/非 https）');
@@ -876,11 +613,11 @@ function stopAll(){
   clearInterval(perfTimer); perfTimer = null;
   clearTimeout(rcTimer); rcTimer = null; // 🔴 挂断必须清掉待触发的自动重连（之前挂断后 2 秒定时器照跑=自己又连回去，老大骂的"点挂断也自动重试"）
   try { localStorage.removeItem('moss_live_party'); } catch {}
+  // 🔴 先上传录音再断，否则 audioMod.stop() 会把 MediaRecorder 一起关掉、这段就丢了
+  try { audioMod.stopAndUploadRecording(CONVO).catch(() => {}); } catch {}
   try { ws && ws.close(); } catch {}
-  try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
-  try { actx && actx.close(); } catch {}
-  try { pctx && pctx.close(); } catch {}
-  ws = null; micStream = null; actx = null; pctx = null; analyser = null;
+  audioMod.stop();
+  ws = null;
   keepAwakeOff();
   wst('未连接 · 点「开 始」接通语音');
   $('wBtn').textContent = '开 始'; tipW('已挂断');
@@ -902,8 +639,7 @@ setInterval(() => {
 // 🔴 打断按钮：AI 说话期间服务端不收麦（防手机外放回声自断），要插话点这个 → 开 4 秒收麦窗
 $('bargeBtn').onclick = () => {
   if (!ws || ws.readyState !== 1) return;
-  cancelPlayback(); aiSpeaking = false; $('bargeBtn').style.display = 'none';
-  mutedUntil = Date.now() + 4000; // 打断后 4 秒内丢弃下行残留音频，只留真人声音
+  audioMod.cancelPlayback('', 4000); aiSpeaking = false; $('bargeBtn').style.display = 'none';
   ws.send(JSON.stringify({ action:'client.barge' }));
   wst('请说，我在听…', 'on');
 };
@@ -936,11 +672,10 @@ $('tvBtn').onclick = () => {
 };
 function sendTyped(){ const t = $('txt').value.trim(); if (!t) return; say('u', t + '（打字）'); type(t); $('txt').value = ''; }
 $('txt').addEventListener('keydown', e => { if (e.key === 'Enter') sendTyped(); });
-setInterval(() => { if (running) $('wdiag').textContent = '帧发:' + micSent + ' 帧收:' + framesRx + ' 缓冲:' + backSec.toFixed(2) + 's ctx:' + (pctx ? pctx.state : '-') + ' 采样:' + (pctx ? pctx.sampleRate : '-') + (lastErr ? ' err:' + lastErr : ''); }, 2000);
+setInterval(() => { if (running) { const mt = audioMod.getMetrics(), px = audioMod.pctx; $('wdiag').textContent = '帧发:' + mt.micSent + ' 帧收:' + mt.framesRx + ' 缓冲:' + mt.backSec.toFixed(2) + 's ctx:' + (px ? px.state : '-') + ' 采样:' + (px ? px.sampleRate : '-') + (lastErr ? ' err:' + lastErr : ''); } }, 2000);
 
 // ---------- 光球动画（主页同款：频谱节拍扩散环，无电弧）----------
 const cv = $('orbCv'), cx = cv.getContext('2d');
-let vol = 0; // 麦克风实时音量（worklet 里更新）
 const parts = Array.from({length: 60}, () => ({
   a: Math.random()*Math.PI*2, r: .35+Math.random()*.55, s: .0015+Math.random()*.004,
   z: .4+Math.random()*.6
@@ -961,8 +696,9 @@ function drawOrb(t){
   const base = wrapW * .30;
   // 频谱驱动：低频能量 = 节拍
   let bass = 0;
-  if (analyser && pctx && pctx.state === 'running'){
-    analyser.getByteFrequencyData(freqData);
+  const an = audioMod.analyser, px = audioMod.pctx;
+  if (an && px && px.state === 'running'){
+    an.getByteFrequencyData(freqData);
     let bs = 0; for(let i=1;i<=10;i++) bs += freqData[i];
     bass = bs/10/255;
   }
@@ -1175,7 +911,7 @@ function ribbons(){
   setTimeout(() => { c.innerHTML = ''; }, 5200);
 }
 // ===== 特效音效（纯 WebAudio 合成，不下载音频文件、不花钱、可离线）=====
-const BUILD = '20261208-seoul-fix3';
+const BUILD = '20261208-seoul-rec1';
 let sfxCtx = null;
 function sfxInit(){
   try {
@@ -1336,8 +1072,14 @@ function guessHit(){
   if (!game || (game.type !== 'guess' && game.type !== 'hot' && game.type !== 'song' && game.type !== 'emoji')) return false;
   game.playing = false; game.done = true; game.score++; stat();
   const cb = $('clueBtn'); if (cb) cb.disabled = true; // 猜完了线索按钮直接灰掉，点了也不给
-  big('<div class="qbig">🎉 猜对了！</div><div class="qbig" style="font-size:clamp(38px,7.5vw,90px);letter-spacing:6px">' + game.word + '</div>');
-  celebrate();
+  const ans = game.word;
+  syncReveal(
+    '<div class="qbig" style="animation:bombpulse .5s ease-in-out infinite">🎉 正在揭晓答案…</div>',
+    () => {
+      big('<div class="qbig">🎉 猜对了！</div><div class="qbig" style="font-size:clamp(38px,7.5vw,90px);letter-spacing:6px">' + ans + '</div>');
+      celebrate();
+    }
+  );
   return true;
 }
 // 🔴 本地线索阶梯（2026-11-19 重做）：先给画面/心情/同类/谜面，最后才报字数拆字。
@@ -1436,7 +1178,7 @@ const CLUE_META = {
   '上市': { scene:'敲钟照片挂满走廊，全员群里刷屏', mood:'熬了很多年，就等那一声锣', kin:'跟 IPO、股票、市值是一套', riddle:'打两个字：创业公司的毕业典礼' },
   '期权': { scene:'入职时说的“未来价值”，看不懂但很心动', mood:'行权那天才知道是饼还是钱', kin:'跟股票、融资、股权是一家', riddle:'打两个字：画在四年后的饼' },
   '股票': { scene:'茶水间聊它比聊工作热烈', mood:'绿的时候谁都装没看', kin:'跟基金、理财、涨跌是一伙的', riddle:'打两个字：全公司最爱假装修行的东西' },
-  '裁员名单': { scene:'传闻中的那张纸，谁都不敢问', mood:'名单没公布，人心先散了', kin:'跟裁员、优化、N+1 是一串', riddle:'打四个字：最不想看到的一张纸' },
+  '裁员名单': { scene:'传闻中的那张表，工位上的眼神一下子全变了', mood:'谁都不敢问，人人都在暗暗查退路', kin:'跟优化、N+1 补偿、HR 约谈是一串的', riddle:'打四个字：最不想在上面看到自己名字的一张纸' },
   '猎头': { scene:' LinkedIn 消息一出，工位上的心就晃一下', mood:'不理怕错过，理了怕被盯上', kin:'跟跳槽、简历、offer 是一条线', riddle:'打两个字：专挖墙角的人' },
   '简历': { scene:'每年更新一次，更新完就会想离职', mood:'写成就比写岗位难', kin:'跟面试、跳槽、猎头是一条线', riddle:'打两个字：一张纸决定一小时面试' },
   'Offer': { scene:'邮件标题带它，加班都香了', mood:'纠结的那三天最失眠', kin:'跟面试、跳槽、猎头是一串', riddle:'打五个字母：辞职的勇气来源' },
@@ -1467,7 +1209,7 @@ const CLUE_META = {
   '恭喜发财': { scene:'过年超市循环播放，一开口就是祝福', mood:'春节最洗脑的一句', kin:'跟《财神到》《喜洋洋》是一家人', riddle:'打四个字：过年最常听到的祝福歌' },
   '小苹果': { scene:'广场上一起跳的那首，动作很简单', mood:'旋律一响就忘不掉', kin:'跟《最炫民族风》《江南style》同属洗脑神曲', riddle:'打三个字：一种水果，也是一支舞' },
   '我和我的祖国': { scene:'一句“一刻也不能分割”', mood:'大型活动常一起合唱的那首', kin:'跟《歌唱祖国》《我的中国心》是同类', riddle:'打六个字：一首大合唱的爱国歌' },
-  '流浪地球': { scene:'地球装上发动机，带着家一起跑', mood:'国产科幻打开大门的那部', kin:'跟《三体》《星际穿越》是同一挂', riddle:'打四个字：带着地球去流浪' },
+  '流浪地球': { scene:'人类给脚下的蓝色星球装上巨型发动机，带着家园一起逃离太阳系', mood:'国产硬核科幻打开大门的那一部', kin:'跟《三体》《星际穿越》是同一挂的硬核科幻', riddle:'打四个字：带着家园星一起奔向新星系' },
   '让子弹飞': { scene:'“让子弹飞一会儿”，还有那列火车', mood:'台词被玩了很多年', kin:'跟《一步之遥》《邪不压正》同一位导演', riddle:'打四个字：一句台词火了十几年' },
   '夏洛特烦恼': { scene:'一觉醒来回到学生时代', mood:'笑着笑着就沉默的那部', kin:'跟《西虹市首富》《羞羞的铁拳》同一个团队', riddle:'打五个字：回到过去重来一次' },
   '你好，李焕英': { scene:'穿越回去见妈妈那部', mood:'春节档哭倒一片', kin:'跟《热辣滚烫》同一位女导演', riddle:'打六个字：笑着进去哭着出来' },
@@ -1479,7 +1221,7 @@ const CLUE_META = {
   '哪吒之魔童降世': { scene:'我命由我不由天', mood:'国产动画票房神话', kin:'跟《姜子牙》《深海》是同一挂', riddle:'打七个字：一个踩着风火轮的小孩' },
   'RFID 智能标签': { scene:'一个小方块，过闸门就响，仓库不用一个个扫', mood:'让零售盘点变快的那个技术', kin:'跟条码、二维码是亲戚，但它不用对着看', riddle:'打五个字母：不靠眼睛也能数清货' },
   '三十周年': { scene:'2024 年那场庆典，很多人拍了合影', mood:'一家外企在中国待了多久的答案', kin:'跟周年庆、里程碑是一家的', riddle:'打四个字：1994 到 2024 的这段路' },
-  '昆山创新中心': { scene:'去年刚启动，落地在这座县级市', mood:'研发和涂布线都在那儿扩建', kin:'跟研发中心、亚太中心是一串', riddle:'打六个字：公司在中国的创新大本营' },
+  '昆山创新中心': { scene:'2024 年在江苏那座百强县启动，研发和涂布实验都在这儿扩建', mood:'亚太技术实力大升级的标志性基地', kin:'跟实验室、技术孵化、研发大楼是一串的', riddle:'打六个字：公司在中国新落地的技术大本营' },
   '涂布线': { scene:'长长的机器，胶水均匀铺在卷材上', mood:'一条线开起来就是一整卷', kin:'跟模切、分切、复卷是一条产线', riddle:'打三个字：把胶抹匀的那条产线' },
   '开门红': { scene:'新年第一单、第一个月，图个好彩头', mood:'销售最想听到的三个字', kin:'跟业绩、达成、目标是一家的', riddle:'打三个字：一年头一个月就要的那个彩头' },
   '年会节目': { scene:'合唱、小品、舞蹈，总有一个逃不掉', mood:'彩排到晚上十点的那个东西', kin:'跟节目单、彩排、主持是一套', riddle:'打四个字：每年必交的那个作业' },
@@ -1543,7 +1285,24 @@ const CLUE_META = {
   '集装箱': { scene:'一装就是几十吨，卡车拉走', mood:'出货那天最壮观', kin:'跟仓库、出货、物流是一家的', riddle:'打三个字：码头上那种大铁箱' },
   '出货': { scene:'车一到就开始装，装完签单', mood:'月底最忙', kin:'跟仓库、物流、发货是一套', riddle:'打两个字：货离开工厂那一刻' },
   '排产': { scene:'哪个先做、哪个插单，全靠这张表', mood:'一改就全线重排', kin:'跟排期、交期、产能是一家的', riddle:'打两个字：先做哪个后做哪个' },
-  'PPT': { scene:'最后一页永远是谢谢聆听，改到凌晨三点还在调字号', mood:'做的时候恨它，讲的时候靠它', kin:'跟 Excel、文档、汇报是同事', riddle:'三个字母：越花时间，越显得内容少' }
+  'PPT': { scene:'最后一页永远是谢谢聆听，改到凌晨三点还在调字号', mood:'做的时候恨它，讲的时候靠它', kin:'跟 Excel、文档、汇报是同事', riddle:'三个字母：越花时间，越显得内容少' },
+  '早八': { scene:'闹钟响了三遍才睁眼，拎着豆浆狂奔去赶地铁', mood:'每周一到周五最痛苦的时刻', kin:'跟打卡、通勤、困意是一伙的', riddle:'打两个字：比早九还要命的出门时间' },
+  '吃瓜': { scene:'群里突然刷起消息，端起板凳默默围观真相反转', mood:'最快乐的围观姿势，嘴上说不管心里全看了', kin:'跟八卦、热搜、反转是一家人', riddle:'打两个字：边看热闹边啃水果的动作' },
+  '抢红包': { scene:'群里刚跳出红底黄字，所有人秒变手速之王', mood:'手快有一块八，手慢只剩谢谢老板', kin:'跟手气最佳、拼手速、拜年是一套', riddle:'打三个字：过年群里最拼手速的运动' },
+  'KTV': { scene:'包厢灯光一暗，麦克风传一圈，总有人霸占点歌台', mood:'平时话最少的那位，拿麦就不撒手', kin:'跟麦霸、唱歌、团建聚餐是一伙的', riddle:'三个字母：最爱让人一展歌喉的娱乐场' },
+  '咖啡续命': { scene:'早上没喝它睁不开眼，下午没喝它脑子转不动', mood:'当代办公室人手一杯的灵魂液体', kin:'跟美式、拿铁、提神是一家的', riddle:'打四个字：靠苦水撑住全天工作量' },
+  '发工资': { scene:'手机突然叮咚一声短信进来，嘴角瞬间压不住', mood:'每个月最神清气爽的一天，然后立刻还花呗', kin:'跟薪资条、到账、奖金是一串的', riddle:'打三个字：打工人每月最盼望的短信' },
+  '加鸡腿': { scene:'干完一票漂亮活，老板或网友顺口赏的一句最高表扬', mood:'不一定真吃得着，但听了心里美滋滋', kin:'跟夸奖、鼓励、奖励是一伙的', riddle:'打三个字：干得漂亮时口头上最爱赏的荤菜' },
+  '双休': { scene:'不用设闹钟睡到自然醒，连着两天属于自己', mood:'世上最朴素也最珍贵的幸福', kin:'跟周末、放假、单休的反义词', riddle:'打两个字：打工人最基本的两天喘息时间' },
+  '下班': { scene:'电脑一合、包一拎，脚步轻快得像刚考完试', mood:'一天里最精神焕发的那五分钟', kin:'跟打卡、回家、晚高峰是一套', riddle:'打两个字：每天在工位上倒数着盼的那一刻' },
+  '暴富': { scene:'过年拜年、转发锦鲤、买彩票时心里默念的头号愿望', mood:'嘴上说健康就好，心里其实最想这个', kin:'跟发财、中大奖、财务自由是一家的', riddle:'打两个字：一夜之间变有钱的终极梦想' },
+  '躺赢': { scene:'啥力气没费，队友太强把把带飞直接拿冠军', mood:'让人羡慕嫉妒恨的最高境界', kin:'跟好运、抱大腿、锦鲤是一伙的', riddle:'打两个字：不用拼命也能拿第一' },
+  '锦鲤': { scene:'池塘里游的红白大鱼，一到转发抽奖就被供起来', mood:'自带全宇宙最好运气的吉祥物', kin:'跟欧皇、抽奖、幸运星是一家的', riddle:'打两个字：寓意好运连连的观赏鱼' },
+  '打工人': { scene:'早上说早安，晚上说晚安，自嘲里带着坚强', mood:'大家互称一声同志的流行自称', kin:'跟社畜、搬砖、职场人是一伙的', riddle:'打三个字：靠双手挣工资的群体统称' },
+  '升职加薪': { scene:'年终总结写得漂漂亮亮，最盼年底宣布这四个字', mood:'职场人最实实在在的年度好消息', kin:'跟晋升、调薪、出任 CEO 是一串的', riddle:'打四个字：既涨头衔又涨钱的好事' },
+  '年终总结': { scene:'翻着一年聊天记录和邮件，凑出一份漂亮 PPT', mood:'干了一年活，最怕还要写十页纸复盘', kin:'跟汇报、复盘、PPT 是一套', riddle:'打四个字：每年腊月最费头发的那份文档' },
+  '年货': { scene:'坚果礼盒、砂糖橘、春联瓜子塞满后备箱', mood:'只要开始置办它，年味就真的浓了', kin:'跟春联、年夜饭、大采购是一家的', riddle:'打两个字：过年前大包小包往家拎的吃穿用度' },
+  '年夜饭': { scene:'全家人围坐一桌，鸡鸭鱼肉摆满，举杯碰个满怀', mood:'一年到头最温暖热腾腾的一顿', kin:'跟春晚、守岁、饺子是一套', riddle:'打三个字：除夕晚上最丰盛的那一桌' }
 };
 function clueLineSafe(line, w){
   const cs = [...String(w || '').replace(/[《》]/g, '')];
@@ -1551,19 +1310,12 @@ function clueLineSafe(line, w){
   return true;
 }
 function clueLadder(w){
-  const key = String(w || '').replace(/[《》]/g, ''), m = CLUE_META[key] || {}, cs = [...key], L = cs.length || 1, out = [];
+  const key = String(w || '').replace(/[《》]/g, ''), m = CLUE_META[key] || {}, cs = [...key], out = [];
   const add = (k, t) => { if (t && clueLineSafe(t, key)) out.push({ k: k, t: t }); };
   // 🔴 字数不算线索（老大 2026-11-19）：字数改成标题常驻在大屏上方
   add('画面', m.scene); add('心情', m.mood); add('同类', m.kin); add('谜面', m.riddle);
-  // 🔴 没有手写线索的词，也绝不再报“第几个字”（老大三次点名嫌 low）：给通用的语义提示
   if (!out.length){
-    out.push({ k: '场景', t: '这词常出现在办公室、会议室或年会上，跟日常上班直接相关' });
-    out.push({ k: '语气', t: '念出来时，大家大概率会笑一下或者叹一口气' });
-    out.push({ k: '同类', t: '它是公司里天天在说、但很少有人认真解释的那一类词' });
-    out.push({ k: '谜面', t: '打一日常词：一听就懂，一看就会点头' });
-  } else if (out.length < 3){
-    out.push({ k: '同类', t: '跟公司里最常见的那几个词沾亲带故' });
-    out.push({ k: '谜面', t: '打一日常词：说出来全场都会点头' });
+    out.push({ k: '字形', t: '答案一共 ' + cs.length + ' 个字，猜中就能拿分' });
   }
   return out;
 }
@@ -1753,7 +1505,6 @@ function ctlRoll(){
     // 🔴 停表不砸球：只改上面那行大字，球继续转（旧版 big() 整屏替换 → 用户以为"地球没了"）
     const rn = $('rollname'); if (rn) rn.textContent = '🎉 ' + winner;
     const t = $('ngtipx'); if (t) t.textContent = '抽中 ' + winner + ' · 再点「开始滚动」继续抽';
-    type('【游戏】幸运点名结果：「' + winner + '」被抽中了！请热情宣布，让他上台领奖或互动，并说一句烘托气氛的话。');
     celebrate(true); // 抽中=高潮：烟花+礼炮一起上
     rollNgCount();  // 被抽中的人从池子里去掉，剩多少人实时更新
   });
@@ -1785,10 +1536,44 @@ const OFF_QUIZ = [
   { q:'公司在中国的主要涂布工厂在？', hint:'都在南方，一个在江苏，一个在广东', o:['昆山和广州','北京和上海','成都和西安','沈阳和武汉'], a:'昆山和广州' },
   { q:'RFID 智能标签最典型的用途是？', hint:'跟“盘点”“零售”有关，不用一个个扫', o:['服装零售与仓储盘点','做菜','照明','供暖'], a:'服装零售与仓储盘点' },
   { q:'2024 年公司迎来在华多少周年？', hint:'1994 年落地，2024 年正好一个整数', o:['三十周年','十周年','二十周年','四十周年'], a:'三十周年' },
-  { q:'公司培训中心培养的是哪类人才？', hint:'全国第一所，教的是这个行业的加工手艺', o:['不干胶标签加工','厨师','司机','会计'], a:'不干胶标签加工' }
+  { q:'公司培训中心培养的是哪类人才？', hint:'全国第一所，教的是这个行业的加工手艺', o:['不干胶标签加工','厨师','司机','会计'], a:'不干胶标签加工' },
+  { q:'不干胶标签撕下来后，被扔掉的那层底纸叫？', hint:'三个字，负责托住背胶、用完就揭', o:['离型纸','宣纸','牛皮纸','硫酸纸'], a:'离型纸' },
+  { q:'把一整版标签按形状一刀压切出来的工序叫？', hint:'两个字，车间老师傅天天调试精度', o:['模切','激光焊','电镀','注塑'], a:'模切' },
+  { q:'年会上大家公认“最想跳过但最不敢跳过”的环节是？', hint:'全员鼓掌、有人掏出手机计时', o:['领导致辞','发红包','吃大餐','抽一等奖'], a:'领导致辞' },
+  { q:'同事发消息只说「在吗？」而不说事，多半是？', hint:'打工人第六感拉响警报的那种', o:['有活要派给你','要请你喝奶茶','中彩票分你一半','发错群了'], a:'有活要派给你' },
+  { q:'下面哪种操作最容易让车间质检员血压升高？', hint:'标签行业最致命的几毫米误差', o:['标签翘边贴歪','按时下班','设备保养亮绿灯','提前备好物料'], a:'标签翘边贴歪' },
+  { q:'中国农历新年贴「福」字常倒着贴，寓意是？', hint:'利用了一个谐音梗', o:['福到了','福跑了','省胶水','防掉色'], a:'福到了' },
+  { q:'下面哪个成语不是用来拜年送祝福的？', hint:'有一个是形容加班惨状或跑路的', o:['走为上计','万事如意','马到成功','步步高升'], a:'走为上计' },
+  { q:'咖啡和茶里共同起到提神醒脑作用的成分是？', hint:'打工人每天早八的续命因子', o:['咖啡因','维生素C','葡萄糖','胶原蛋白'], a:'咖啡因' },
+  { q:'正常情况下，一年当中白天最长、黑夜最短的是哪一天？', hint:'二十四节气之一，一般在六月', o:['夏至','立春','秋分','冬至'], a:'夏至' },
+  { q:'高铁列车行驶途中，硬币能立在窗台不倒主要说明？', hint:'物理课常考的平稳性与惯性', o:['列车运行极平稳','硬币涂了不干胶','车窗有磁铁','空气没有阻力'], a:'列车运行极平稳' },
+  { q:'艾利丹尼森亚太研发中心是哪一年建立的？', hint:'比全球第一所培训中心晚 6 年（2000+6）', o:['2006 年','1999 年','2015 年','2022 年'], a:'2006 年' }
 ];
-const OFF_IDIOMS = ['一帆风顺','万事如意','心想事成','步步高升','蒸蒸日上','马到成功','五福临门','喜气洋洋','团团圆圆','年年有余','红红火火','前程似锦','大展宏图','旗开得胜','欢声笑语','国泰民安'];
-const OFF_TOPICS = ['说说你最想跟海德堡机长说的一句话','公司还在招印刷机长和质检工程师，简历可以直接投给 HR','用一句话夸夸你们部门（不许说「我们很努力」）','说说今年最想吐槽的一件事（善意版）','模仿一下高总开会最常说的一句话','今年的一个高光时刻','说个只有艾利人才懂的梗','给明年立一个 flag','表演一个 10 秒才艺','说一句最想对公司说的话','用三个词形容今年的车间','夸夸你左手边那位同事','如果你能给公司加一条福利，加什么','现场用最夸张的语气念一遍「不干胶」'];
+const OFF_IDIOMS = [
+  '一帆风顺','顺理成章','章法井然','然荻读书','书香门第','一马当先','先发制人','人山人海','海阔天空','空前绝后',
+  '后起之秀','秀外慧中','中流砥柱','万事如意','意气风发','发扬光大','大展宏图','图谋不轨','大显身手','手到擒来',
+  '来日方长','长风破浪','浪子回头','头头是道','道听途说','说一不二','二龙戏珠','珠光宝气','气宇轩昂','心想事成',
+  '成千上万','万象更新','新陈代谢','欣欣向荣','荣华富贵','贵人相助','助人为乐','乐极生悲','乐此不疲','步步高升',
+  '升官发财','财源广进','进退两难','难能可贵','蒸蒸日上','上行下效','笑逐颜开','开卷有益','益寿延年','年年有余',
+  '余音绕梁','马到成功','功德圆满','满面春风','风调雨顺','顺水推舟','五福临门','门庭若市','市井之徒','喜气洋洋',
+  '洋洋得意','意犹未尽','尽善尽美','美轮美奂','美中不足','足智多谋','谋事在人','人定胜天','天长地久','久别重逢',
+  '逢凶化吉','吉祥如意','团团圆圆','圆木警枕','红红火火','火树银花','花好月圆','前程似锦','锦绣前程','锦上添花',
+  '花团锦簇','旗开得胜','胜券在握','欢声笑语','语重心长','长治久安','安居乐业','业精于勤','勤能补拙','国泰民安',
+  '安富尊荣','百尺竿头','龙马精神','神采奕奕','一心一意','十全十美','三阳开泰','泰然自若','若有所思','思前想后',
+  '画龙点睛','晴空万里','里应外合','合家欢乐','雪中送炭','名列前茅','水到渠成','千军万马','金玉满堂','堂堂正正',
+  '正大光明','明察秋毫','生龙活虎','虎虎生威','威风凛凛','春暖花开','开天辟地','地大物博','博大精深','深谋远虑',
+  '兴高采烈','飞黄腾达','达官显贵','风华正茂','自强不息','息息相关','才高八斗','八仙过海'
+];
+const OFF_TOPICS = [
+  '说说你最想跟海德堡机长说的一句话','公司还在招印刷机长和质检工程师，现场谁想内推自己','用一句话夸夸你们部门（不许说「我们很努力」）',
+  '说说今年最想吐槽的一件事（善意版）','模仿一下高总开会最常说的一句话','今年自己在公司最骄傲的高光时刻',
+  '说个只有艾利人才秒懂的车间或办公室梗','给明年立一个绝不轻易倒下的 flag','现场表演一个 10 秒才艺（唱歌/模仿/冷笑话都行）',
+  '如果能给全公司加一条最离谱但超爽的福利，你加什么','用三个词形容你今年的状态','夸夸坐在你左手边那位同事的三个优点',
+  '现场用播音腔深情朗诵一遍「压敏胶不干胶离型纸」','说说你入职公司第一天闹过最尴尬的事','如果今天中了一等奖，奖金你打算怎么花',
+  '用一句话总结今年最让你感谢的一位搭档','现场模仿一下早上赶打卡差点迟到的样子','如果明天突然多放三天假，你现在最想飞去哪',
+  '聊聊今年加班吃过最难忘的一顿外卖或夜宵','假设你是今天年会总导演，你会给高总安排什么节目','用动物来比喻你们团队的日常气氛，像什么',
+  '分享一个你在工作群里发过最社死的消息','现场即兴给大家送一句不重样的 2027 新年祝福','如果把你的今年拍成一部电影，片名叫什么'
+];
 function ctlQuiz(){
   $('ctl').innerHTML = ''; $('extra').innerHTML = ''; // 防重入按钮翻倍
   big('<div class="qbig">点「开始出题」</div><div class="ai">出题直接上屏，不用连 AI</div>');
@@ -1847,11 +1632,17 @@ function quizPick(i){
     tipW('答错了一个：' + game.opts[i]);
     return;
   }
-  game.score++; sfx('ding'); celebrate(); game.playing = false;
+  game.score++; sfx('ding'); game.playing = false;
   game.done = true;
   if (quizMainBtn) quizMainBtn.textContent = '下一题'; // 答对了，主按钮才变成「下一题」
   stat();
-  big('<div class="qbig" style="font-size:clamp(20px,2.8vw,30px);opacity:.7">' + q.q + '</div><div class="qbig" style="color:#ffd76e">✅ 答对了</div><div class="qbig" style="font-size:clamp(22px,3.2vw,38px)">正确答案：' + q.a + '</div>');
+  syncReveal(
+    '<div class="qbig" style="animation:bombpulse .5s ease-in-out infinite">⚡ 揭晓结果…</div>',
+    () => {
+      celebrate();
+      big('<div class="qbig" style="font-size:clamp(20px,2.8vw,30px);opacity:.7">' + q.q + '</div><div class="qbig" style="color:#ffd76e">✅ 答对了</div><div class="qbig" style="font-size:clamp(22px,3.2vw,38px)">正确答案：' + q.a + '</div>');
+    }
+  );
   const ex = $('extra'); if (ex) ex.innerHTML = ''; // 「下一题」在主按钮上，不再往下面另起一行
 }
 function quizHint(){
@@ -1915,15 +1706,43 @@ function idiomRender(tip){
     if (!next){ tipW('AI 接不上了 · 你赢！'); celebrate(true); return; }
     IDIOM.chain.push(next); sfx('ding');
     idiomRender('AI 接了「' + next + '」· 该你了');
-    if (running) type('【游戏】成语接龙人机 PK：你接了「' + IDIOM.chain[IDIOM.chain.length - 2] + '」，现在请 AI 用尾字「' + next.slice(-1) + '」再接一个成语，只说一个词，不要解释。');
   };
+}
+const IDIOM_HOMO = {
+  '上':['尚','赏','商'], '事':['世','市','式','势','士'], '意':['义','艺','益','异','易','毅'], '成':['城','程','诚','承','乘'],
+  '功':['工','公','攻','恭'], '心':['新','辛','欣','信','薪'], '日':['入'], '天':['添','甜'], '年':['念'],
+  '人':['仁','任','忍'], '大':['达'], '风':['丰','峰','封','锋','蜂'], '水':['谁','税'], '顺':['瞬'],
+  '升':['生','声','胜','省'], '门':['们'], '圆':['园','源','缘','元','远'], '余':['鱼','愉','于','与','语','雨'],
+  '火':['伙','货'], '锦':['紧','进','金','尽'], '胜':['盛','圣','声'], '笑':['孝','效','校'], '安':['按','暗','岸'],
+  '先':['仙','鲜','闲','显'], '海':['害'], '空':['控'], '后':['候','厚'], '秀':['绣','袖'], '中':['忠','终','钟'],
+  '柱':['祝','注','助','筑'], '发':['法','罚'], '图':['途','徒','突'], '来':['赖'], '长':['常','场','畅','唱'],
+  '浪':['朗'], '头':['投','透'], '道':['到','倒','盗'], '说':['硕'], '二':['尔'], '珠':['诸','主','朱','竹'],
+  '气':['起','奇','齐','期','企'], '昂':['盎'], '万':['腕','晚'], '新':['心','欣','辛'], '谢':['写','卸'],
+  '荣':['容','融','溶'], '贵':['桂','归','规'], '助':['注','祝','住'], '乐':['勒'], '悲':['杯','碑','北'],
+  '疲':['皮','脾'], '财':['才','材','采','彩'], '进':['近','尽','金','锦','劲'], '难':['南','男'], '效':['笑','校','孝'],
+  '开':['凯'], '益':['意','义','艺','易'], '梁':['良','凉','亮','两'], '满':['漫'], '舟':['周','州','洲'],
+  '市':['事','世','式','势'], '洋':['扬','阳','杨','羊','养'], '尽':['进','近','金','锦'], '美':['每','梅','眉'],
+  '足':['族','卒','祖'], '谋':['某'], '久':['九','酒','就'], '逢':['风','丰','封','峰'], '吉':['急','及','集','极','即'],
+  '枕':['真','珍','振','阵'], '花':['华','化','画','话'], '语':['余','雨','与','宇'], '业':['夜','叶','野'],
+  '勤':['琴','秦','亲'], '拙':['卓','桌','捉'], '头':['投','透'], '神':['身','深','伸','申'], '奕':['意','义','艺'],
+  '泰':['太','态'], '若':['弱'], '思':['丝','私','司','斯'], '睛':['精','惊','京','经'], '里':['理','礼','力','立','历'],
+  '合':['和','河','何','荷'], '炭':['谈','弹','探'], '茅':['毛','茂','帽'], '堂':['唐','糖','躺'], '正':['政','证','争'],
+  '明':['名','鸣','铭'], '毫':['好','豪','号'], '虎':['胡','湖','护','互'], '威':['微','危','威','唯'], '博':['伯','泊','勃'],
+  '深':['身','神','伸'], '虑':['绿','律','率'], '烈':['猎','列'], '达':['大'], '茂':['冒','帽','貌'], '息':['喜','希','稀','西'],
+  '关':['官','观','冠','管'], '斗':['都','抖'], '海':['嗨']
+};
+function idiomMatches(prev, next){
+  if (!prev || !next) return false;
+  const tail = prev.slice(-1);
+  const head = next.slice(0, 1);
+  if (tail === head) return true;
+  return (IDIOM_HOMO[tail] || []).indexOf(head) >= 0;
 }
 // 本地 AI 接龙：从成语库里找首字=上词尾字（或同音）且没出现过的
 function idiomAIAnswer(prev){
   if (!prev) return '';
   const tail = prev.slice(-1);
-  const HOMO = { '上':['尚'], '事':['世','市','式'], '意':['义','艺'], '成':['城','程'], '功':['工','公'], '心':['新','辛'], '日':['入'], '天':['添'], '年':['念'], '人':['仁'], '大':['达'], '风':['丰'], '水':['谁'], '顺':['瞬'], '升':['生'], '门':['们'], '圆':['园','源'], '余':['鱼','愉'], '火':['伙'], '锦':['紧'], '胜':['盛'], '笑':['孝'], '安':['按'] };
-  const accept = [tail].concat(HOMO[tail] || []);
+  const accept = [tail].concat(IDIOM_HOMO[tail] || []);
   const pool = OFF_IDIOMS.filter(w => IDIOM.chain.indexOf(w) < 0 && accept.indexOf(w.slice(0, 1)) >= 0);
   if (!pool.length) return '';
   return pool[Math.floor(Math.random() * pool.length)];
@@ -1959,7 +1778,6 @@ function talkAutoPick(){
   game.playing = true; game.score++; stat();
   big('<div class="qbig">🎤</div><div class="qbig" style="font-size:clamp(34px,6.5vw,80px)">请 ' + name + ' 上台</div><div class="bighint line">鼓掌 · 讲完点「下一位」接着抽</div>');
   celebrate(true);
-  if (running) type('【游戏】现场请「' + name + '」上台，你来即兴串一段热场词，30~45 秒，善意玩梗不揭短，讲完调用 PARTY.confetti() 撒花。名字只能是「' + name + '」。');
   return name;
 }
 const TALK = { drawn: [] };
@@ -2002,7 +1820,15 @@ const OFF_SYNC = [
   { q:'同事发「有空吗」一般是？', o:['要改需求','要请假','想聊天','想借钱'] },
   { q:'最能代表今年心情的词是？', o:['稳','忙','卷','赢'] },
   { q:'年会上最尴尬的环节是？', o:['领导讲话','抽奖落空','表演节目','合影'] },
-  { q:'放假最想干的事是？', o:['睡到自然醒','出去玩','陪家人','打游戏'] }
+  { q:'放假最想干的事是？', o:['睡到自然醒','出去玩','陪家人','打游戏'] },
+  { q:'周一早上到工位第一件事？', o:['倒杯水/咖啡','看消息','先发呆','打开表格'] },
+  { q:'发完年终奖最想先买？', o:['换新手机','大吃一顿','存起来','给家里买礼物'] },
+  { q:'最怕在群里看见哪个头像闪？', o:['老板','客户','HR','项目经理'] },
+  { q:'开长会时大家表面认真其实在？', o:['看时间','列买菜清单','回别人消息','放空发呆'] },
+  { q:'下午三点突然犯困你会？', o:['点杯冰美式','去茶水间逛','摸鱼刷手机','硬扛到底'] },
+  { q:'年底最让人瞬间破防的一句话？', o:['再加把劲','下周复盘','明年再说','今天不回去了'] },
+  { q:'车间和办公室公认的续命神器？', o:['空调','咖啡机','Wi-Fi','双休'] },
+  { q:'如果今天只能许一个新年愿望？', o:['暴富','不加班','身体健康','中特等奖'] }
 ];
 let syncStep = 0, syncA = null, syncQ = null;
 function ctlSync(){
@@ -2062,9 +1888,15 @@ function syncPick(i){
   if (syncStep === 0){ syncA = syncQ.o[i]; syncStep = 1; sfx('ding'); syncRender('第 1 位已选（保密）· 换第 2 位'); return '第 1 位已选'; }
   const b = syncQ.o[i], same = b === syncA;
   game.playing = false; game.done = true;
-  if (same){ game.score++; celebrate(true); } else { game.wrong++; }
+  if (same){ game.score++; } else { game.wrong++; }
   stat();
-  big('<div class="qbig">' + (same ? '🤝 默契 +1' : '😅 没对上') + '</div><div class="bighint">第 1 位：' + syncA + '　｜　第 2 位：' + b + '</div><div class="bighint line">' + (same ? '这俩是真懂对方' : '换一题再来') + '</div>');
+  syncReveal(
+    '<div class="qbig" style="animation:bombpulse .5s ease-in-out infinite">🤝 正在对比两人选择…</div>',
+    () => {
+      if (same) celebrate(true);
+      big('<div class="qbig">' + (same ? '🤝 默契 +1' : '😅 没对上') + '</div><div class="bighint">第 1 位：' + syncA + '　｜　第 2 位：' + b + '</div><div class="bighint line">' + (same ? '这俩是真懂对方' : '换一题再来') + '</div>');
+    }
+  );
   const ex = $('extra');
   if (ex){
     ex.innerHTML = '<div class="taplist"><button class="bt" id="syNext">下一题</button></div>';
@@ -2073,8 +1905,20 @@ function syncPick(i){
   return same ? '默契 +1' : '没对上';
 }
 // ---------- 真心话大冒险 dare ----------
-const OFF_TRUTH = ['今年最想撤回的一条工作群消息是什么？','开会时偷偷干过别的事吗？','上次说「马上好」其实是多久之后？','今年最想感谢的同事是谁，为什么？','手机里最不想被看到的分组名是什么？','最近一次因为工作想哭是因为什么？'];
-const OFF_DARE = ['用最夸张的语气夸一下你左边的人','模仿老板开会最常说的一句话','当场给通讯录第 3 个人发一条“谢谢”','用方言说一句“新年快乐”','做 10 秒才艺表演，不许说不','和随机一个人交换一件外套穿 30 秒'];
+const OFF_TRUTH = [
+  '今年最想撤回的一条工作群消息是什么？','开会时偷偷干过别的事吗？','上次说「马上好」其实是多久之后？',
+  '今年最想感谢的同事是谁，为什么？','手机里最不想被看到的分组名是什么？','最近一次因为工作崩溃是因为什么？',
+  '入职以来闹过最大的一次乌龙是什么？','你心里觉得公司里谁最会摸鱼？','如果能重选一次，你还会选现在这个岗位吗？',
+  '工作群里你用得最违心的表情包是哪一个？','发工资那天你最多一分钟内花过多少钱？','如果突然中了一千万，明天还会来上班吗？',
+  '说一件你以为没人知道但其实大家都看出来的事','今年给自己定过最离谱的 KPI 是啥？','现场最想跟谁偷偷交换一天工位？'
+];
+const OFF_DARE = [
+  '用最夸张的语气夸一下你左边的人','模仿老板开会最常说的一句话','当场给通讯录第 3 个人发一条“谢谢你”',
+  '用方言深情朗诵一句“新年快乐暴富”','做 10 秒才艺表演，不许说不','和随机一位同事交换一件外套穿 30 秒',
+  '用最快语速一口气念完：不干胶贴牢不翘边','摆一个你觉得最帅的领奖姿势定格 5 秒','给台下随机一位同事鞠躬并说“明年靠你了”',
+  '闭眼原地转三圈再指一个人（指到谁谁喝一杯）','用新闻联播腔播报今晚的菜单或奖品','对着麦克风学一声猫叫或霸总笑三声',
+  '现场做 5 个标准深蹲并大喊“身体倍棒”','挑一位在场同事十指相扣夸他三秒','把手机相册倒数第 3 张照片展示给旁边人看（隐私可跳换一张）'
+];
 function ctlDare(){
   $('ctl').innerHTML = ''; $('extra').innerHTML = '';
   big('<div class="qbig">🎲 真心话 还是 大冒险</div><div class="bighint">点一个，卡面直接上屏</div>');
@@ -2094,9 +1938,18 @@ const OFF_TONGUE = [
   '四是四，十是十，十四是十四，四十是四十',
   '黑化肥发灰会挥发，灰化肥挥发会发黑',
   '红鲤鱼与绿鲤鱼与驴',
-  '牛郎恋刘娘，刘娘念牛郎',
+  '牛郎恋刘娘，刘娘念牛郎，牛郎年年恋刘娘，刘娘年年念牛郎',
   '吃葡萄不吐葡萄皮，不吃葡萄倒吐葡萄皮',
-  '门口有五棵柳，柳下有一头牛'
+  '门口有五棵柳，柳下有一头牛',
+  '八百标兵奔北坡，炮兵并排北边跑',
+  '扁担长，板凳宽，扁担没有板凳宽，板凳没有扁担长',
+  '粉红墙上画凤凰，凤凰画在粉红墙，红凤凰粉凤凰，粉红凤凰花凤凰',
+  '哥哥弟弟坡前坐，坡上卧着一只鹅，坡下流着一条河',
+  '老龙恼怒闹老农，老农恼怒闹老龙，农怒龙恼农更怒，龙恼农怒龙怕农',
+  '七巷一个漆匠，西巷一个锡匠，七巷漆匠偷了西巷锡匠的锡',
+  '天上看满天星，地上看满地坑，坑里看满坑冰',
+  '小光和小刚，抬着水桶上山岗，上山岗，歇歇凉',
+  '打南边来了个哑巴，腰里别了个喇叭；打北边来了个喇嘛，手里提了个獭犸'
 ];
 function ctlTongue(){
   $('ctl').innerHTML = ''; $('extra').innerHTML = '';
@@ -2116,7 +1969,12 @@ function tongueNext(){
 const OFF_EMOJI = [
   { e:'🧧', a:'红包' }, { e:'🥟', a:'饺子' }, { e:'🧨', a:'鞭炮' }, { e:'🏮', a:'灯笼' },
   { e:'💰', a:'压岁钱' }, { e:'🚄', a:'春运' }, { e:'📺', a:'春晚' }, { e:'🎆', a:'烟花' },
-  { e:'🍲', a:'团圆饭' }, { e:'🀄', a:'福字' }, { e:'🎤', a:'麦克风' }, { e:'☕', a:'下午茶' }
+  { e:'🍲', a:'团圆饭' }, { e:'🀄', a:'福字' }, { e:'🎤', a:'麦克风' }, { e:'☕', a:'下午茶' },
+  { e:'🐟💧', a:'摸鱼' }, { e:'🍉👀', a:'吃瓜' }, { e:'⏰🏃💨', a:'早八' }, { e:'🧧📱', a:'抢红包' },
+  { e:'🎤🎶🍻', a:'KTV' }, { e:'☕⚡💻', a:'咖啡续命' }, { e:'📱💸😊', a:'发工资' }, { e:'🍗👍', a:'加鸡腿' },
+  { e:'🛌📅✌️', a:'双休' }, { e:'💻🔒🚶', a:'下班' }, { e:'💰🚀✨', a:'暴富' }, { e:'🛋️🏆', a:'躺赢' },
+  { e:'🐟✨🙏', a:'锦鲤' }, { e:'🧱💼', a:'打工人' }, { e:'📈💰', a:'升职加薪' }, { e:'📊📝😫', a:'年终总结' },
+  { e:'🍊🥜🛍️', a:'年货' }, { e:'🍲🥂👨‍👩‍👧‍👦', a:'年夜饭' }
 ];
 function ctlEmoji(){
   $('ctl').innerHTML = ''; $('extra').innerHTML = '';
@@ -2412,12 +2270,60 @@ window.PARTY = {
     if (game.type === 'emoji'){ const e = emojiNext(); sendPageState(); return '已换下一题，屏幕图标是 ' + e + '（答案保密）'; }
     return '当前游戏「' + game.type + '」没有“换词”这一步';
   },
-  // 🔴 数字炸弹：AI 用代码埋雷/报数（page_cmd 调），页面才会真收窄、真爆炸。绝不靠嘴说数字。
-  bombArm(n){ if (!game || game.type !== 'bomb') return '当前不在数字炸弹'; n = Math.round(Number(n)); if (!(n>=1 && n<=100)) return '埋雷要 1~100 的整数'; game.bomb=n; game.lo=1; game.hi=100; game.armed=true; game.playing=true; game.done=false; try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} stat(); bombShow(1,100,'💣 雷已埋好 · 数字保密（只有 AI 和主持人知道）· 开始轮流报数'); sendPageState(); return '雷已埋好（数字保密，别念出来），范围 1~100，请玩家轮流报数'; },
-  bombGuess(n){ if (!game || game.type !== 'bomb') return '当前不在数字炸弹'; if (!game.armed) return '还没埋雷：先 page_cmd 执行 PARTY.bombArm(数字)'; n = Math.round(Number(n)); if (!(n>=1 && n<=100)) return '报数要 1~100 的整数'; const r = bombStep(n); if (r.hit){ game.armed=false; game.playing=false; game.done=true; try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} stat(); bombBoom(''); sendPageState(); return '砰！踩中炸弹 ' + game.bomb + '，爆炸了（现在可以公布答案）'; } bombShow(r.lo,r.hi,'刚报 '+n+' · 安全，继续（'+r.lo+' ~ '+r.hi+'）'); try{ localStorage.setItem('moss_party_state', JSON.stringify(game)); }catch(e){} sendPageState(); return '报 '+n+' 安全 · 区间收窄到 '+r.lo+' ~ '+r.hi+'，继续'; },
-  clue(){ const line = showClue(); return line ? ('第 ' + game.clues + ' 条线索已上屏：' + line) : '当前不在你描述我猜'; },
-  // 🔴 快问快答：AI 自己点「开始出题」出题上屏，再照着念（人不触发 AI 时也能手点）
-  nextQuestion(){ const q = quizNext(); if (!q) return '当前不在快问快答'; if (!game || !game.opts) return '题目已上屏：' + q; return '题目已上屏：' + q + '｜选项：' + game.opts.map((o, i) => (i + 1) + '. ' + o).join(' / ') + '（照念题目和这四个选项，等大家抢答；玩家喊完用 PARTY.quizAnswer 判）'; },
+  bombArm(n){
+    if (!game || game.type !== 'bomb') openStage('bomb');
+    const v = (n == null || n === '') ? (1 + Math.floor(Math.random() * 100)) : Math.round(Number(n));
+    if (!(v >= 1 && v <= 100)) return '埋雷要 1~100 的整数';
+    game.bomb = v; game.lo = 1; game.hi = 100; game.total = 100;
+    game.armed = true; game.playing = true; game.done = false;
+    try { localStorage.setItem('moss_party_state', JSON.stringify(game)); } catch(e){}
+    stat();
+    bombShow(1, 100, '💣 雷已埋好 · 数字保密（只有 AI 和主持人知道）· 开始轮流报数');
+    sendPageState();
+    return '雷已埋好（数字保密，别念出来），范围 1~100，请玩家轮流报数';
+  },
+  bombGuess(n){
+    if (!game || game.type !== 'bomb') return '当前不在数字炸弹';
+    if (!game.armed) return '还没埋雷：先调 PARTY.bombArm()';
+    const v = Math.round(Number(n));
+    if (!(v >= 1 && v <= 100)) return '报数要 1~100 的整数';
+    if (v < game.lo || v > game.hi) return '报数 ' + v + ' 超出了当前安全范围 ' + game.lo + ' ~ ' + game.hi + '，请提醒玩家重报';
+    const r = bombStep(v);
+    if (r.hit){
+      const boomNum = game.bomb;
+      game.armed = false; game.playing = false; game.done = true;
+      try { localStorage.setItem('moss_party_state', JSON.stringify(game)); } catch(e){}
+      stat();
+      syncReveal(
+        '<div class="qbig" style="animation:bombpulse .35s ease-in-out infinite">💣 引信冒烟了…</div>',
+        () => { bombBoom(''); }
+      );
+      sendPageState();
+      return '砰！踩中炸弹 ' + boomNum + '，爆炸了（现在可以公布答案并起哄）';
+    }
+    bombShow(r.lo, r.hi, '刚报 ' + v + ' · 安全，继续（' + r.lo + ' ~ ' + r.hi + '）');
+    try { localStorage.setItem('moss_party_state', JSON.stringify(game)); } catch(e){}
+    sendPageState();
+    return '报 ' + v + ' 安全 · 区间收窄到 ' + r.lo + ' ~ ' + r.hi + '，继续';
+  },
+  clue(){ const line = showClue(); return line ? ('第 ' + game.clues + ' 条参考线索：' + line + '（你可以结合词义自由发挥描述，绝别说出答案里的字）') : '当前不在猜词类游戏'; },
+  // 🔴 快问快答：AI 自己出题（支持题库或现场动态 customQuiz）
+  nextQuestion(){ const q = quizNext(); if (!q) return '当前不在快问快答'; if (!game || !game.opts) return '题目已上屏：' + q; return '题目已上屏：' + q + '｜选项：' + game.opts.map((o, i) => (i + 1) + '. ' + o).join(' / ') + '（直接念题和四个选项，玩家喊出答案就调 PARTY.quizAnswer 判）'; },
+  customQuiz(q, opts, ans, hint){
+    if (!game || game.type !== 'quiz') openStage('quiz');
+    const o = Array.isArray(opts) ? opts.map(String).slice(0, 4) : [];
+    const a = String(ans || o[0] || '');
+    if (!q || o.length < 2) return '需要题干和至少 2 个选项';
+    game.q = { q: String(q), o, a, hint: String(hint || '') };
+    game.opts = offShuffle(o.slice());
+    game.dead = []; game.done = false; game.playing = true; game.clues = 0;
+    stat();
+    if (quizMainBtn) quizMainBtn.textContent = '开始出题';
+    big('<div class="qbig">' + game.q.q + '</div><div class="bighint" id="qline">全场抢答 · 喊出选项</div><div class="qopts" id="qopts"></div>');
+    quizRenderOpts();
+    sendPageState();
+    return '新题已上屏：' + game.q.q + '｜选项：' + game.opts.map((x, i) => (i + 1) + '. ' + x).join(' / ');
+  },
   // 🔴 快问快答判分：AI 只说答案，判对错交给页面（绝不许 AI 自己宣布对错）
   quizAnswer(a){
     if (!game || game.type !== 'quiz' || !game.opts) return '当前不在快问快答';
@@ -2439,40 +2345,102 @@ window.PARTY = {
   // 自动抽人上台（AI 用）：屏幕显示真名
   talkAuto(){ if (!game || game.type !== 'talk') openStage('talk'); const n = talkAutoPick(); return n ? ('请「' + n + '」上台，你可以即兴串 30~45 秒热场词，讲完调 PARTY.confetti()') : '名单为空，先导入名单'; },
   talkCard(){ if (!game || game.type !== 'talk') openStage('talk'); const t = pickFresh(OFF_TOPICS, 'talk'); big('<div class="bighint">脱口秀 · 话题卡</div><div class="qbig" style="font-size:clamp(30px,5vw,60px);line-height:1.3">' + t + '</div><div class="bighint line">即兴讲 60~90 秒，讲完撒花</div>'); game.playing = true; stat(); return '话题已上屏：' + t + '（就这个话题即兴讲 60~90 秒，中途别反问，讲完调 PARTY.confetti()）'; },
-  // 🔴 成语接龙：AI 出一个成语上屏，玩家用尾字接，接上了 AI 调 addScore
-  idiomCard(mode){ if (!game || game.type !== 'idiom') openStage('idiom'); IDIOM.mode = mode === 'ai' ? 'ai' : 'human'; IDIOM.chain = []; const w = offIdiomOne(); sendPageState(); return '成语接龙（' + (IDIOM.mode === 'ai' ? '人机 PK' : '人对人') + '）首词：' + w + '（请用尾字「' + String(w).slice(-1) + '」往下接；玩家接对了调 PARTY.addScore(1)，要 AI 自己接就调 PARTY.idiomAI()）'; },
-  // AI 自己接一句（人机 PK 模式）
-  idiomAI(){ if (!game || game.type !== 'idiom') return '当前不在成语接龙'; const prev = IDIOM.chain[IDIOM.chain.length - 1] || ''; const next = idiomAIAnswer(prev); if (!next) return 'AI 接不上了（尾字「' + String(prev).slice(-1) + '」库里没有），宣布玩家赢，然后调 PARTY.finale()'; IDIOM.chain.push(next); idiomRender('AI 接了「' + next + '」· 该你了'); sendPageState(); return 'AI 接了：' + next + '（尾字「' + next.slice(-1) + '」，轮到玩家）'; },
+  // 🔴 成语接龙：支持玩家接词校验入链 + AI 从百条成语库或自拟成语接龙
+  idiomCard(mode){ if (!game || game.type !== 'idiom') openStage('idiom'); IDIOM.mode = mode === 'ai' ? 'ai' : 'human'; IDIOM.chain = []; const w = offIdiomOne(); sendPageState(); return '成语接龙（' + (IDIOM.mode === 'ai' ? '人机 PK' : '人对人') + '）首词：' + w + '（请用尾字「' + String(w).slice(-1) + '」接，同音也算）'; },
+  idiomPlayer(word){
+    if (!game || game.type !== 'idiom') openStage('idiom');
+    if (!IDIOM.chain.length) offIdiomOne();
+    const w = String(word || '').replace(/[\s，。！？!?,."“”'《》]/g, '').trim();
+    if (w.length < 4) return '成语至少 4 个字，请让玩家重说';
+    const prev = IDIOM.chain[IDIOM.chain.length - 1] || '';
+    if (IDIOM.chain.indexOf(w) >= 0) return '「' + w + '」前面已经用过啦，换一个';
+    if (prev && !idiomMatches(prev, w)) return '没接上：上个词尾字是「' + prev.slice(-1) + '」，「' + w + '」首字对不上';
+    IDIOM.chain.push(w); game.score++; IDIOM.turn++; stat(); sfx('ding');
+    idiomRender(IDIOM.mode === 'ai' ? ('玩家接了「' + w + '」+1 · 轮到 AI') : ('接上了「' + w + '」+1 · 下一位请用「' + w.slice(-1) + '」接'));
+    sendPageState();
+    return '✅ 玩家接上「' + w + '」+1 分，当前尾字「' + w.slice(-1) + '」' + (IDIOM.mode === 'ai' ? '（接着调 PARTY.idiomAI() 接龙）' : '');
+  },
+  idiomAI(customWord){
+    if (!game || game.type !== 'idiom') return '当前不在成语接龙';
+    const prev = IDIOM.chain[IDIOM.chain.length - 1] || '';
+    let next = '';
+    const cw = String(customWord || '').replace(/[\s，。！？!?,."“”'《》]/g, '').trim();
+    if (cw.length >= 4 && IDIOM.chain.indexOf(cw) < 0 && (!prev || idiomMatches(prev, cw))) next = cw;
+    else next = idiomAIAnswer(prev);
+    if (!next) return 'AI 接不上了（尾字「' + String(prev).slice(-1) + '」没接住），宣布玩家赢，调 PARTY.finale()';
+    IDIOM.chain.push(next); sfx('ding');
+    idiomRender('AI 接了「' + next + '」· 该你了');
+    sendPageState();
+    return 'AI 接了：' + next + '（尾字「' + next.slice(-1) + '」，轮到玩家）';
+  },
   setBig(title, sub){ big('<div class="word" style="font-size:clamp(24px,4.5vw,44px)">' + title + '</div>' + (sub ? '<div class="sub">' + sub + '</div>' : '')); return '大屏已更新'; },
   setScore(n){ if (game){ game.score = Number(n)||0; stat(); return '得分已改为 ' + game.score; } return '没在游戏中'; },
   addScore(n){ if (game){ game.score = (Number(game.score)||0) + (Number(n)||1); stat(); return '得分已加到 ' + game.score; } return '没在游戏中'; },
   confetti(){ ribbons(); return '彩带已撒（普通庆祝用彩带雨，大结局/冠军请调 PARTY.finale() 烟花秀）'; },
   fireworks(){ fireworks(); return '烟花已放（高光时刻专用）'; },
   finale(){ fireworks(); ribbons(); return '大结局：烟花秀+彩带雨全上！'; },
-  rollNames(list){ const arr = Array.isArray(list) ? list : String(list||'').split(/[,，\n]/); const ns = arr.map(s=>String(s).trim()).filter(Boolean); if (!ns.length) return '名单为空'; const n = rollStart(ns); return '滚动中，共 ' + n + ' 人'; },
-  stopRoll(){ const w = rollStop(); if (!w) return '没在滚动（先调 rollNames 起滚）'; fireworks(); return '抽中：' + w; },
+  rollNames(list){
+    if (!ngNames.length) ngNames = ngLoad();
+    if (!ngNames.length) ngNames = NG_DEMO.slice();
+    const arr = !list ? ngNames : (Array.isArray(list) ? list : String(list || '').split(/[,，\n]/));
+    const ns = arr.map(s => String(s).trim()).filter(Boolean);
+    if (!ns.length) return '名单为空';
+    const n = rollStart(ns);
+    return '滚动中，共 ' + n + ' 人（喊停就调 PARTY.stopRoll()）';
+  },
+  stopRoll(){
+    const w = rollStop();
+    if (!w) return '没在滚动（先调 PARTY.rollNames() 起滚）';
+    syncReveal(
+      '<div class="qbig" style="animation:bombpulse .4s ease-in-out infinite">🎯 正在锁定幸运观众…</div>',
+      () => {
+        const rn = $('rollname'); if (rn) rn.textContent = '🎉 ' + w;
+        const t = $('ngtipx'); if (t) t.textContent = '抽中 ' + w + ' · 再点「开始滚动」继续抽';
+        sfx('ding'); setTimeout(() => sfx('cannon'), 180);
+        celebrate(true);
+        rollNgCount();
+      }
+    );
+    return '抽中：' + w;
+  },
   say(text){ const box = $('big'); box.querySelectorAll('.ai:not(.ai-live)').forEach(e => e.remove()); let d = box.querySelector('.ai-live'); if (!d){ d = document.createElement('div'); d.className = 'ai ai-live'; box.appendChild(d); } d.textContent = String(text).slice(0, 200); return '已上屏'; },
-  // 🔴 实时状态：AI 问“页面有啥/现在玩到哪/几个游戏”必须现查这个，别凭记忆瞎说
+  // 🔴 实时状态：同步给服务端 instructions，AI 无需每轮多调一次 page_state
   state(){
     const GAMES = { guess:'AI你描述我猜', bomb:'数字炸弹', roll:'AI幸运点名', quiz:'AI快问快答', idiom:'成语接龙', hot:'年度热词竞猜', talk:'AI主持脱口秀', song:'AI猜歌猜影', sync:'默契大考验', dare:'真心话大冒险', tongue:'绕口令挑战', emoji:'看图猜词' };
-    return JSON.stringify({
+    if (!ngNames.length) ngNames = ngLoad();
+    const pool = ngNames.length ? ngNames : NG_DEMO;
+    const leftNames = pool.filter(n => rollDrawn.indexOf(n) < 0);
+    const curType = game ? game.type : '';
+    const extra = {};
+    if (curType === 'quiz' && game.q){
+      extra.当前题目 = game.q.q;
+      extra.当前选项 = (game.opts || []).map((o, i) => (i + 1) + '.' + o + ((game.dead || []).indexOf(i) >= 0 ? '(已排除)' : ''));
+    }
+    if (curType === 'idiom' && IDIOM.chain.length){
+      extra.接龙模式 = IDIOM.mode;
+      extra.接龙链 = IDIOM.chain.slice(-6).join(' → ');
+      extra.当前尾字 = IDIOM.chain[IDIOM.chain.length - 1].slice(-1);
+    }
+    if (curType === 'bomb'){
+      extra.炸弹状态 = game.armed ? ('已埋雷，当前安全区间 ' + (game.lo || 1) + '~' + (game.hi || 100)) : '未埋雷';
+    }
+    if ((curType === 'guess' || curType === 'hot' || curType === 'song' || curType === 'emoji') && game.word){
+      extra.下一条参考线索 = clueFor(game.word, (game.clues || 0) + 1);
+    }
+    return JSON.stringify(Object.assign({
       游戏总数: Object.keys(GAMES).length,
-      游戏清单: Object.values(GAMES),
-      进阶玩法: ['AI主持脱口秀','AI猜歌猜影（语音点播即可）'],
       当前界面: game ? GAMES[game.type] : '游戏列表首页',
-      // 🔴 本局答案（AI 专用）：之前词只塞进一次性 typedCtx，用完即清 → AI 第二轮就忘了，
-      // 反过来问玩家"你说个词"（2026-11-18 实锤）。词必须随 state 每次现查都在。
       当前答案: game ? (game.type === 'bomb' ? (game.armed && game.bomb != null ? String(game.bomb) : null) : ((game.type === 'guess' || game.type === 'hot' || game.type === 'song' || game.type === 'emoji') ? String(game.word || '') : null)) : null,
       当前图标: game && game.type === 'emoji' ? String(game.emoji || '') : null,
-      当前答案用法: '这就是本局玩家要猜的词/炸弹数字：只准用它给线索，绝对不能念出来或说出包含的字。',
       正在玩: !!(game && game.playing),
       比分: game ? { 线索: game.clues, 猜错: game.wrong, 得分: game.score } : null,
       大屏文字: (($('big') && $('big').innerText) || '').replace(/\s+/g,' ').slice(0,120),
       可用按钮: [].map.call(document.querySelectorAll('#ctl .bt'), b => b.textContent),
       语音已接通: running,
-      词库数量: WORDS.length,
-      名单: ($('names') ? $('names').value.split('\n').filter(Boolean) : [])
-    });
+      名单总人数: pool.length,
+      剩余未抽人数: leftNames.length,
+      名单预览: leftNames.slice(0, 40)
+    }, extra));
   }
 };
 stat();

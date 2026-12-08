@@ -167,6 +167,7 @@
 <button class="bt ghost" id="exitTv" onclick="document.body.classList.remove('takeover')">退出全屏</button>
 <button class="bt ghost" id="tvBtn" style="display:none">全屏接管（备用）</button>
 
+<script src="/moss-audio.js?v=1"></script>
 <script src="/localvoice.js?v=4"></script>
 <script>
 const $ = id => document.getElementById(id);
@@ -175,9 +176,14 @@ let ws = null, running = false, rcTimer = null, replacedByOther = false, upFatal
 // 🔴 tok 键必须和主页分开（之前两页共用 moss_tok，同一浏览器双开=两页抢同一个会话，服务端互踢=无限重连）
 const TOK = localStorage.getItem('moss_tok_games') || (localStorage.setItem('moss_tok_games', String(Date.now().toString(36) + Math.random().toString(36).slice(2, 8))), localStorage.getItem('moss_tok_games'));
 let reconnects = 0;
-let micStream = null, actx = null, pctx = null, analyser = null, node = null, workletURL = null, outGain = null;
-let aiSpeaking = false;
-let micSent = 0, framesRx = 0, lastErr = '';
+let aiSpeaking = false, vol = 0, lastErr = '';
+const audioMod = MossAudio.createSessionAudio({
+  leadSeconds: 0.16,
+  getWs: () => ws,
+  isRunning: () => running,
+  onMicLevel: v => { vol = v; },
+});
+function cancelPlayback(runId, muteMs){ audioMod.cancelPlayback(runId, muteMs); }
 function reportErr(kind, msg, where){
   const line = kind + ':' + String(msg).slice(0, 160) + (where ? ' @' + where : '');
   try { $('widget').classList.add('open'); tipW(line); } catch(e){}
@@ -201,114 +207,7 @@ window.onunhandledrejection = function(e){ reportErr('Promise错误', (e && e.re
     if (!ins[0].label) setTimeout(reload, 4000);
   }).catch(() => {});
 })();
-async function pickMic(){
-  // 🔴 绝不做"反复开关试音"：iOS/安卓先开一关一再开，第二次录音是静音（2026-11-18 手机实测，把好好的链路改坏两次）。
-  // 只在用户手动选过麦克风时用那个 deviceId，否则原样走浏览器默认。
-  const base = { echoCancellation:true, noiseSuppression:true };
-  let saved = '';
-  try { saved = localStorage.getItem('moss_mic_id') || ''; } catch {}
-  if (saved) {
-    try { return await navigator.mediaDevices.getUserMedia({ audio: Object.assign({ deviceId: { exact: saved } }, base) }); }
-    catch { try { localStorage.removeItem('moss_mic_id'); } catch {} }
-  }
-  return navigator.mediaDevices.getUserMedia({ audio: base });
-}
-async function startMic(){
-  micStream = await pickMic();
-  actx = new AudioContext({ sampleRate: 48000 });
-  if (actx.state === 'suspended') await actx.resume();
-  if (!workletURL) workletURL = URL.createObjectURL(new Blob([`
-    class R extends AudioWorkletProcessor{
-      constructor(){ super(); this.ratio = sampleRate/16000; this.acc=0; this.cnt=0; this.pos=0; this.b=[]; }
-      process(inp){
-        const ch = inp[0][0];
-        if (ch){
-          for (let i=0;i<ch.length;i++){
-            // 🔴 降采样必须 ratio 个输入出 1 个（48k→16k）。旧写法 pos += ratio / pos -= 1 = 每个采样都输出
-            // = 48k 数据贴 16k 标签上行，MOSS 听到慢 3 倍低 3 倍的声音，零转写（2026-11-18 23:23 实锤）
-            this.acc += ch[i]; this.cnt++; this.pos++;
-            if (this.pos >= this.ratio){
-              this.pos = 0;
-              let v = this.acc/this.cnt; this.acc=0; this.cnt=0;
-              if (v > 1) v = 1; else if (v < -1) v = -1;
-              this.b.push(v);
-              if (this.b.length >= 1600){ const o = Int16Array.from(this.b.splice(0,1600).map(x=>x<0?x*0x8000:x*0x7fff)); this.port.postMessage(o.buffer,[o.buffer]); }
-            }
-          }
-        }
-        return true;
-      }
-    }
-    registerProcessor('r',R);
-  `], { type:'text/javascript' }));
-  await actx.audioWorklet.addModule(workletURL);
-  const src = actx.createMediaStreamSource(micStream);
-  node = new AudioWorkletNode(actx, 'r');
-  node.port.onmessage = e => {
-    if (running && ws && ws.readyState === 1){
-      // 🔴 上行必须带 tagged-v1 标签：0x00 = 麦克风 PCM16(16k)。不带标签 MOSS 直接无视（=“说话听不到”）
-      const out = new Uint8Array(e.data.byteLength + 1);
-      out[0] = 0; out.set(new Uint8Array(e.data), 1);
-      ws.send(out.buffer);
-      micSent++;
-    }
-    const i16 = new Int16Array(e.data);
-    let sum = 0; for (let i=0;i<i16.length;i+=4) sum += i16[i]*i16[i];
-    const rms = Math.sqrt(sum/(i16.length/4))/32768;
-    vol = rms;
-    // 🔴 本地打断阈值 0.12→0.30：手机外放的 AI 自己声音就能过 0.12，本地一刀切掉播放=“声音很小/听着听着没了”。
-    // 真人大声插话（对着喊）仍能秒断；轻声插话交给服务端回声门判 240ms 后放行
-    if (rms > 0.30 && aiSpeaking) cancelPlayback();
-  };
-  src.connect(node);
-}
-
-// ---------- 播放 48k 下行（自适应缓冲 + 时钟归零防漂移）----------
-let playQ = [], nextStart = 0, liveSrc = [], LEAD = 0.35, lastArrival = 0, mutedUntil = 0, lastUnder = 0;
-function onAudioFrame(ab){
-  if (!pctx) return;
-  if (Date.now() < mutedUntil) return; // 🔴 用户点「打 断」后丢弃下行残留，别边听用户边播 AI
-  framesRx++;
-  if (pctx.state === 'suspended') pctx.resume().catch(() => {});
-  const wall = performance.now();
-  if (lastArrival && wall - lastArrival > 450 && !liveSrc.length && !playQ.length) nextStart = 0;
-  lastArrival = wall;
-  playQ.push(ab);
-  schedulePlayback();
-}
-function schedulePlayback(){
-  if (!pctx || pctx.state !== 'running' || !analyser) return;
-  const now = pctx.currentTime;
-  // 🔴 欠载自适应 0.35~0.9s（固定 0.35 聊久必卡）
-  if (playQ.length === 0 && nextStart < now + 0.05) { LEAD = Math.min(0.9, LEAD + 0.12); lastUnder = performance.now(); }
-  else if (playQ.length > 6 && performance.now() - lastUnder > 2500) LEAD = Math.max(0.35, LEAD - 0.02);
-  if (nextStart < now + LEAD) nextStart = now + LEAD;
-  while (playQ.length){
-    const ab = playQ.shift();
-    const view = new DataView(ab);
-    const n = Math.floor(view.byteLength/2);
-    if (n <= 0) continue;
-    const buf = pctx.createBuffer(1, n, 48000);
-    const d = buf.getChannelData(0);
-    for (let i=0;i<n;i++) d[i] = view.getInt16(i*2, true)/32768;
-    const srcN = pctx.createBufferSource();
-    srcN.buffer = buf; srcN.connect(analyser);
-    const st = nextStart;
-    srcN.start(st);
-    nextStart += buf.duration;
-    const rec = { src: srcN, start: st };
-    liveSrc.push(rec);
-    // 🔴 播完摘掉并 disconnect（不 disconnect 会堆积节点拖死音频线程=越聊越卡）
-    srcN.onended = () => { srcN.disconnect(); const i = liveSrc.indexOf(rec); if (i >= 0) liveSrc.splice(i, 1); };
-  }
-  if (liveSrc.length > 24) { liveSrc = liveSrc.filter(r => { if (r.start < now - 2) { try { r.src.disconnect(); } catch {} return false; } return true; }); }
-}
-function cancelPlayback(){
-  playQ = [];
-  const now = pctx ? pctx.currentTime : 0;
-  for (const r of liveSrc){ if (r.start > now){ try { r.src.onended = null; r.src.stop(); } catch {} } }
-  liveSrc = []; nextStart = 0;
-}
+// ---------- 音频：统一走 MossAudio 官方同构链路 ----------
 
 // ---------- WS ----------
 function connect(){
@@ -337,25 +236,24 @@ function connect(){
       // 🔴 必须限次数：之前无上限重连 + 双开同 tok 互踢 = 重连风暴（12:39 日志实锤连上 1~3 秒就断、无限循环）
       if (reconnects++ >= 5) { stopAll(); wst('连接断开 · 已停止重试'); tipW('连接反复失败，已停止重连。点「开 始」手动重试'); return; }
       running = false;
-      try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
-      try { actx && actx.close(); } catch {}
-      try { pctx && pctx.close(); } catch {}
-      ws = null; micStream = null; actx = null; pctx = null; analyser = null;
+      audioMod.stop();
+      ws = null;
       wst('连接断开 · 自动重连…', 'on'); tipW('连接断开，2 秒后自动重连…');
       clearTimeout(rcTimer); rcTimer = setTimeout(startAll, 2000); // 🔴 定时器存全局，挂断时必须清，否则点挂断 2 秒后又自己活过来
     };
     ws.onmessage = e => {
       try {
-        if (e.data instanceof ArrayBuffer){ onAudioFrame(e.data); return; }
+        if (e.data instanceof ArrayBuffer){ audioMod.onAudioFrame(e.data); return; }
         let m; try { m = JSON.parse(e.data); } catch { return; }
         const a = m.action, d = m.data || {};
-        if (a === 'response.audio.started'){ mutedUntil = 0; aiSpeaking = true; wst('AI 说话中 · 想插话点「打 断」', 'on'); const bb = $('bargeBtn'); if (bb && running) bb.style.display = ''; }
-        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') cancelPlayback(); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
+        if (a === 'audio.chunk'){ audioMod.onChunkMeta(m); return; }
+        if (a === 'response.audio.started'){ aiSpeaking = true; audioMod.onRunStarted(d.run_id || ''); wst('AI 说话中 · 想插话点「打 断」', 'on'); const bb = $('bargeBtn'); if (bb && running) bb.style.display = ''; }
+        else if (a === 'response.audio.done' || a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; wst('通话中 · 你说它听着', 'on'); if (a !== 'response.audio.done') audioMod.cancelPlayback(d.run_id || ''); const bb = $('bargeBtn'); if (bb) bb.style.display = 'none'; }
         else if (a === 'input.transcript.done'){ onHeard(d.text || ''); }
         else if (a === 'input.speech.started'){ wst('🎤 听到你在说话…', 'on'); }
         else if (a === 'input.speech.stopped'){ wst('通话中 · 你说它听着', 'on'); }
         else if (a === 'output.transcript.done'){ onAiSay(d.text || ''); }
-        else if (a === 'response.ended'){ if (!liveSrc.length){ nextStart = 0; } }
+        else if (a === 'response.ended'){ audioMod.resetIdleClock(); }
         else if (a === 'server.upstream.fatal'){ upFatal = d.http || -1; }
         else if (a === 'server.replaced'){ replacedByOther = true; tipW('检测到另一个窗口接管了 AI，本页自动让位'); }
         else if (a === 'server.upstream.closed'){ wst('服务断开 · 点「挂断」再「开始」重连', 'on'); tipW('语音服务断开' + (d.code ? '（'+d.code+(d.reason?' '+d.reason:'')+'）' : '') + '：402=账号余额不足，401=key无效，点「开 始」重试'); }
@@ -422,24 +320,16 @@ async function startAll(){
   starting = true;
   $('wBtn').disabled = true;
   try {
-    wst('请求麦克风…'); tipW('请求麦克风权限…');
-    await startMic();
+    wst('请求麦克风与音频…'); tipW('请求麦克风权限…');
+    await audioMod.start();
     wst('连接服务…'); tipW('连接语音服务…');
-    pctx = new AudioContext({ sampleRate: 48000 });
-    if (pctx.state === 'suspended') await pctx.resume();
-    analyser = pctx.createAnalyser(); analyser.fftSize = 256;
-    // 🔴 音量链路：AI 语音源 → analyser(取频谱给光球) → outGain(2.6倍放大+软限幅) → 扬声器。
-    // 之前源只连 analyser 不连 destination，靠 analyser 透传，手机外放音量小；且 MOSS 下行本身电平低。
-    outGain = pctx.createGain(); outGain.gain.value = 2.6;
-    const comp = pctx.createDynamicsCompressor();
-    comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.1;
-    analyser.connect(comp); comp.connect(outGain); outGain.connect(pctx.destination);
     await connect();
     running = true; startTries = 0; reconnects = 0;
     try { localStorage.setItem('moss_live_games', '1'); } catch {}
     keepAwakeOn();
-    $('wBtn').textContent = '挂 断'; wst('通话中 · 你说它听着', 'on'); tipW('语音已接通，直接说话吧'); try { ws.send(JSON.stringify({ action:'client.log', msg:'MICPROBE ' + (window.__micProbe||'?') + ' track=' + ((micStream.getAudioTracks()[0]||{}).label||'?') })); setTimeout(() => { try { ws && ws.readyState === 1 && ws.send(JSON.stringify({ action:'client.log', msg:'VOLSTATS rms=' + (typeof vol==='number'?vol.toFixed(5):'?') + ' sent=' + micSent })); } catch {} }, 3500); } catch {}
+    $('wBtn').textContent = '挂 断'; wst('通话中 · 你说它听着', 'on'); tipW('语音已接通，直接说话吧'); try { const ms = audioMod.micStream; ws.send(JSON.stringify({ action:'client.log', msg:'MICPROBE ' + (window.__micProbe||'?') + ' track=' + ((ms && ms.getAudioTracks()[0]||{}).label||'?') })); setTimeout(() => { try { const mt = audioMod.getMetrics(); ws && ws.readyState === 1 && ws.send(JSON.stringify({ action:'client.log', msg:'VOLSTATS rms=' + (typeof vol==='number'?vol.toFixed(5):'?') + ' sent=' + mt.micSent })); } catch {} }, 3500); } catch {}
   } catch (err){
+    audioMod.stop();
     lastErr = err.message;
     if (startTries < 1){ startTries++; wst('连接失败，自动重试…'); tipW('连接失败，1.5 秒后自动重试…'); starting = false; clearTimeout(rcTimer); rcTimer = setTimeout(startAll, 1500); return; }
     startTries = 0; wst('出错'); tipW('出错：' + err.message + '（常见：麦克风权限被拒/无麦克风/非 https）');
@@ -452,10 +342,8 @@ function stopAll(){
   clearTimeout(rcTimer); rcTimer = null; // 🔴 挂断必须清掉待触发的自动重连（之前挂断后 2 秒定时器照跑=自己又连回去，老大骂的"点挂断也自动重试"）
   try { localStorage.removeItem('moss_live_games'); } catch {}
   try { ws && ws.close(); } catch {}
-  try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
-  try { actx && actx.close(); } catch {}
-  try { pctx && pctx.close(); } catch {}
-  ws = null; micStream = null; actx = null; pctx = null; analyser = null;
+  audioMod.stop();
+  ws = null;
   keepAwakeOff();
   wst('未连接 · 点「开 始」接通语音');
   $('wBtn').textContent = '开 始'; tipW('已挂断');
@@ -502,8 +390,7 @@ type = function(t){
 // 🔴 打断按钮：AI 说话期间服务端不收麦（防手机外放回声自断），要插话点这个 → 开 4 秒收麦窗
 $('bargeBtn').onclick = () => {
   if (!ws || ws.readyState !== 1) return;
-  cancelPlayback(); aiSpeaking = false; $('bargeBtn').style.display = 'none';
-  mutedUntil = Date.now() + 4000; // 打断后 4 秒内丢弃下行残留音频，只留真人声音
+  audioMod.cancelPlayback('', 4000); aiSpeaking = false; $('bargeBtn').style.display = 'none';
   ws.send(JSON.stringify({ action:'client.barge' }));
   wst('请说，我在听…', 'on');
 };
@@ -520,11 +407,10 @@ $('tvBtn').onclick = () => {
 };
 function sendTyped(){ const t = $('txt').value.trim(); if (!t) return; if (!LocalVoice.on) say('u', t + '（打字）'); type(t); $('txt').value = ''; }
 $('txt').addEventListener('keydown', e => { if (e.key === 'Enter') sendTyped(); });
-setInterval(() => { if (running) $('wdiag').textContent = '帧发:' + micSent + ' 帧收:' + framesRx + ' 待播:' + liveSrc.length + ' ctx:' + (pctx ? pctx.state : '-') + ' 采样:' + (pctx ? pctx.sampleRate : '-') + (lastErr ? ' err:' + lastErr : ''); }, 2000);
+setInterval(() => { if (running) { const mt = audioMod.getMetrics(), px = audioMod.pctx; $('wdiag').textContent = '帧发:' + mt.micSent + ' 帧收:' + mt.framesRx + ' 缓冲:' + mt.backSec.toFixed(2) + 's ctx:' + (px ? px.state : '-') + ' 采样:' + (px ? px.sampleRate : '-') + (lastErr ? ' err:' + lastErr : ''); } }, 2000);
 
 // ---------- 光球动画（主页同款：频谱节拍扩散环，无电弧）----------
 const cv = $('orbCv'), cx = cv.getContext('2d');
-let vol = 0; // 麦克风实时音量（worklet 里更新）
 const parts = Array.from({length: 60}, () => ({
   a: Math.random()*Math.PI*2, r: .35+Math.random()*.55, s: .0015+Math.random()*.004,
   z: .4+Math.random()*.6
@@ -545,8 +431,9 @@ function drawOrb(t){
   const base = wrapW * .30;
   // 频谱驱动：低频能量 = 节拍
   let bass = 0;
-  if (analyser && pctx && pctx.state === 'running'){
-    analyser.getByteFrequencyData(freqData);
+  const an = audioMod.analyser, px = audioMod.pctx;
+  if (an && px && px.state === 'running'){
+    an.getByteFrequencyData(freqData);
     let bs = 0; for(let i=1;i<=10;i++) bs += freqData[i];
     bass = bs/10/255;
   }

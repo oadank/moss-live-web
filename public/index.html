@@ -24,6 +24,7 @@
   .status { font-size:12px; color:#8fa3bd; display:flex; align-items:center; gap:8px; }
   .dot { width:8px; height:8px; border-radius:50%; background:#556; transition:.3s; }
   .dot.on { background:#41e0a0; box-shadow:0 0 10px #41e0a0; }
+  .dot.sleep { background:#f5b942; box-shadow:0 0 10px #f5b942; }
   .dot.err { background:#ff5470; box-shadow:0 0 10px #ff5470; }
   @media (max-width:640px){ header { padding:12px 16px; } .brand { font-size:12px; letter-spacing:.2em; } #goParty { font-size:12px; padding:5px 10px; } }
   #lvlwrap { width:70px; height:6px; border-radius:3px; background:#1a2436; overflow:hidden; }
@@ -152,22 +153,30 @@
   <select id="modelSel" class="sel" title="本地模型"><option value="hy4f">hy4f</option><option value="dsv4.1f">dsv4.1f</option><option value="main">main</option></select>
   <button id="camBtn" class="mini" title="摄像头">📷</button>
   <button id="scrBtn" class="mini" title="屏幕共享">🖥️</button>
+  <button id="sleepBtn" class="mini" title="休眠待机（0积分，等任务或定时唤醒）">🌙</button>
   <button id="btn">开 始</button>
   <input id="txt" placeholder="打字也可以…" maxlength="300"><button id="txtSend" class="mini">发</button>
 </div>
 
+<script src="/moss-audio.js?v=1"></script>
 <script src="/localvoice.js?v=4"></script>
 <script>
 const $ = id => document.getElementById(id);
 const btn = $('btn'), dot = $('dot'), stTxt = $('stTxt');
-let ws = null, micStream = null, actx = null, pctx = null, analyser = null, node = null, workletURL = null, outGain = null, rcTimer = null, replacedByOther = false, upFatal = 0;
+let ws = null, ctrlWs = null, ctrlPing = null, rcTimer = null, replacedByOther = false, upFatal = 0;
 const TOK = localStorage.getItem('moss_tok') || (localStorage.setItem('moss_tok', String(Date.now().toString(36) + Math.random().toString(36).slice(2, 8))), localStorage.getItem('moss_tok'));
 let reconnects = 0;
-let nextAt = 0, running = false, vol = 0, aiSpeaking = false;
-let framesRx = 0, playedN = 0, lastErr = '';
+let running = false, isSleeping = false, sleepTimer = null, vol = 0, aiSpeaking = false, lastErr = '';
+const audioMod = MossAudio.createSessionAudio({
+  leadSeconds: 0.16,
+  getWs: () => ws,
+  isRunning: () => running,
+  onMicLevel: v => { vol = v; $('lvl').style.width = Math.min(100, v * 400) + '%'; },
+});
 window.addEventListener('error', e => { lastErr = (e && e.message) || 'unknown'; });
 setInterval(() => {
-  $('diag').textContent = `ws:${ws ? ws.readyState : '-'} 帧收:${framesRx} 播:${playedN} 缓:${Math.max(0, Math.round(queuedMs))}ms 预:${(LEAD * 1000) | 0}ms 断:${gapCount} err:${lastErr || '无'}`;
+  const m = audioMod.getMetrics();
+  $('diag').textContent = `ws:${ws ? ws.readyState : '-'} 帧收:${m.framesRx} 播:${m.playedN} 缓:${Math.round(m.backSec * 1000)}ms 预:${m.leadMs}ms 断:${m.gaps} err:${lastErr || '无'}`;
 }, 500);
 
 // ---------- 光球 ----------
@@ -193,8 +202,9 @@ function drawOrb(t){
   const base = Math.min(w,h) * (document.body.classList.contains('compact') ? .13 : .16);
   // 频谱驱动：低频能量 = 节拍
   let bass = 0;
-  if (analyser && pctx && pctx.state === 'running'){
-    analyser.getByteFrequencyData(freqData);
+  const an = audioMod.analyser, px = audioMod.pctx;
+  if (an && px && px.state === 'running'){
+    an.getByteFrequencyData(freqData);
     let bs = 0; for(let i=1;i<=10;i++) bs += freqData[i];
     bass = bs/10/255;
   }
@@ -259,148 +269,8 @@ function showResult(text){
   setTimeout(()=>{ $('result').style.display='none'; }, 12000);
 }
 
-// ---------- audio ----------
-async function pickMic(){
-  // 🔴 绝不做"反复开关试音"：iOS/安卓先开一关一再开，第二次录音是静音（2026-11-18 手机实测，把好好的链路改坏两次）。
-  // 只在用户手动选过麦克风时用那个 deviceId，否则原样走浏览器默认。
-  const base = { echoCancellation:true, noiseSuppression:true };
-  let saved = '';
-  try { saved = localStorage.getItem('moss_mic_id') || ''; } catch {}
-  if (saved) {
-    try { return await navigator.mediaDevices.getUserMedia({ audio: Object.assign({ deviceId: { exact: saved } }, base) }); }
-    catch { try { localStorage.removeItem('moss_mic_id'); } catch {} }
-  }
-  return navigator.mediaDevices.getUserMedia({ audio: base });
-}
-async function startMic(){
-  micStream = await pickMic();
-  actx = new AudioContext({ sampleRate: 48000 });
-  if (!workletURL) workletURL = URL.createObjectURL(new Blob([`
-    class R extends AudioWorkletProcessor{
-      constructor(o){
-        super();
-        this.b=[]; this.acc=0; this.cnt=0; this.pos=0;
-        this.ratio = (o && o.processorOptions && o.processorOptions.ratio) || 3;
-      }
-      process(inp){
-        const ch = inp[0][0]; if(ch){
-          for(let i=0;i<ch.length;i++){
-            this.acc += ch[i]; this.cnt++; this.pos++;
-            if(this.pos >= this.ratio){
-              this.pos = 0;
-              this.b.push(this.acc/this.cnt);
-              this.acc=0; this.cnt=0;
-              if(this.b.length>=1600){
-                const o=Int16Array.from(this.b.splice(0,1600).map(v=>v<0?v*0x8000:v*0x7fff));
-                this.port.postMessage(o.buffer,[o.buffer]);
-              }
-            }
-          }
-        }
-        return true;
-      }
-    }
-    class P extends AudioWorkletProcessor{
-      constructor(){
-        super();
-        this.q=new Float32Array(96000); this.w=0; this.r=0;
-        this.port.onmessage = e => {
-          const d = new Int16Array(e.data);
-          for(let i=0;i<d.length;i++){ this.q[this.w % 96000] = d[i]/32768; this.w++; }
-          if(this.w - this.r > 90000) this.r = this.w - 90000;
-        };
-      }
-      process(_, outputs){
-        const o = outputs[0][0];
-        for(let i=0;i<o.length;i++){
-          if(this.w > this.r){ o[i] = this.q[this.r % 96000]; this.r++; }
-          else { o[i] = 0; }
-        }
-        return true;
-      }
-    }
-    registerProcessor('r',R);
-    registerProcessor('p',P);
-  `], {type:'text/javascript'}));
-  await actx.audioWorklet.addModule(workletURL);
-  const src = actx.createMediaStreamSource(micStream);
-  node = new AudioWorkletNode(actx, 'r', { processorOptions: { ratio: actx.sampleRate / 16000 } });
-  node.port.onmessage = e => {
-    const i16 = new Int16Array(e.data);
-    let sum = 0;
-    for (let i = 0; i < i16.length; i += 4) sum += i16[i] * i16[i];
-    const rms = Math.sqrt(sum / (i16.length / 4)) / 32768;
-    $('lvl').style.width = Math.min(100, rms * 400) + '%';
-    if (running && ws && ws.readyState === 1) {
-      const out = new Uint8Array(e.data.byteLength + 1);
-      out[0] = 0; // tagged-v1：0x00 = 麦克风 PCM
-      out.set(new Uint8Array(e.data), 1);
-      ws.send(out.buffer);
-    }
-    // 本地抢话辅助：AI 说话时你开口（连续 300ms 有声），立刻停掉 AI 的播放，
-    // 让 MOSS 能听清你（回声不再盖住你），它就会真的被打断
-    // 🔴 本地打断阈值 0.09→0.30：手机外放 AI 自己的声音就能过 0.09，误触发=播放被切（"声音很小/听不清"帮凶之一）
-    if (aiSpeaking && rms > 0.30) { if (++loudRun >= 3) { loudRun = 0; cancelPlayback(); } } else loudRun = 0;
-  };
-  src.connect(node); // 不连 destination，避免回声
-}
-
-// ---------- 播放调度（自适应抗抖：排队链一断就自动加深预缓冲，直到不断流）----------
-let playQ = [], nextStart = 0, liveSrc = [], queuedMs = 0, LEAD = 0.35, gapCount = 0, lastFrameAt = 0, lastArrival = 0, lastUnder = 0;
-let loudRun = 0; // 连续响帧计数（本地抢话判定）
-function onAudioFrame(ab){
-  if (!pctx) return;
-  if (pctx.state === 'suspended') pctx.resume().catch(() => {});
-  const wall = performance.now();
-  if (aiSpeaking && lastFrameAt && wall - lastFrameAt > 600) gapCount++; // 🔴 250→600ms：MOSS 按句生成，句间 300~500ms 停顿是常态，旧阈值把正常句间当断流，leadSec 一路顶到 1.2s 上限=每句都延迟 1.2 秒播，体感"卡成PPT"（11:54 诊断栏实锤 预:1200ms 断:33）
-  lastFrameAt = wall;
-  // 句间停顿（>450ms 没新帧）且没有待播/在播音频 → 播放时钟归零重排。
-  // 不归零的话 nextStart 只进不退，长对话里越漂越远，最终“字幕在跳、声音没了”。
-  if (lastArrival && wall - lastArrival > 450 && !liveSrc.length && !playQ.length) nextStart = 0;
-  lastArrival = wall;
-  queuedMs += (ab.byteLength / 2 / 48000) * 1000;
-  playQ.push(ab);
-  schedulePlayback();
-}
-function schedulePlayback(){
-  if (!pctx || pctx.state !== 'running' || !analyser) return;
-  const now = pctx.currentTime;
-  // 🔴 欠载自适应：队列见底（要断音）就加深缓冲，最长 0.9s；平稳超 2s 再慢慢收回 0.35s。
-  // 之前固定 0.35s 顶着不降，聊天十几轮后上游句间抖动一变大就频繁欠载=“越聊越卡”。
-  if (playQ.length === 0 && nextStart < now + 0.05) { LEAD = Math.min(0.9, LEAD + 0.12); lastUnder = performance.now(); }
-  else if (playQ.length > 6 && performance.now() - lastUnder > 2500) LEAD = Math.max(0.35, LEAD - 0.02);
-  if (nextStart < now + LEAD) nextStart = now + LEAD;
-  while (playQ.length){
-    const ab = playQ.shift();
-    const view = new DataView(ab);
-    const n = Math.floor(view.byteLength / 2);
-    if (n <= 0) continue;
-    queuedMs -= (n / 48000) * 1000;
-    const buf = pctx.createBuffer(1, n, 48000);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < n; i++) d[i] = view.getInt16(i * 2, true) / 32768;
-    const src = pctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(analyser);
-    const start = nextStart;
-    src.start(start);
-    nextStart += buf.duration;
-    const rec = { src, start };
-    liveSrc.push(rec);
-    // 🔴 播完必须从数组摘掉并断开连接（之前只 filter 不 disconnect，几十轮后 thousands 个节点挂着 analyser=越聊越卡直到卡死）
-    src.onended = () => { playedN++; src.disconnect(); const i = liveSrc.indexOf(rec); if (i >= 0) liveSrc.splice(i, 1); };
-  }
-  // 兜底清历史：已播完的（start + 时长 < now）定期扫地，防 onended 偶发不触发导致堆积
-  if (liveSrc.length > 24) { liveSrc = liveSrc.filter(r => { if (r.start < now - 2) { try { r.src.disconnect(); } catch {} return false; } return true; }); }
-}
-function cancelPlayback(){
-  playQ = [];
-  queuedMs = 0;
-  const now = pctx ? pctx.currentTime : 0;
-  for (const r of liveSrc){ if (r.start > now){ try { r.src.onended = null; r.src.stop(); } catch {} } }
-  liveSrc = [];
-  nextStart = 0;
-}
+// ---------- audio（统一走 MossAudio 官方同构链路）----------
+function cancelPlayback(runId){ audioMod.cancelPlayback(runId); }
 
 // ---------- 全屏/角落状态机：compact=干活中(全屏+右侧任务栏) → mini=出结果(光球缩左下+中间结果卡) → 用户开口回全屏 ----------
 let lastResult = '';
@@ -442,6 +312,101 @@ function fmtTs(iso){
     return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; } catch { return ''; }
 }
 
+function playWakeChime(){
+  try {
+    const c = new (window.AudioContext || window.webkitAudioContext)();
+    [659.25, 880].forEach((freq, i) => {
+      const t = c.currentTime + i * 0.14;
+      const o = c.createOscillator(), g = c.createGain();
+      o.type = 'sine'; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.28, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+      o.connect(g).connect(c.destination);
+      o.start(t); o.stop(t + 0.5);
+    });
+    setTimeout(() => { try { c.close(); } catch {} }, 1200);
+  } catch {}
+}
+
+function handleCtrlEvent(m){
+  const a = m.action, d = m.data || {};
+  if (a === 'server.task.started'){
+    addTask(d.id || 'bg', '后台 ' + (d.agent || 'Agent'), { task: d.task || '' });
+    document.body.classList.add('compact');
+    tip('后台已接单（' + (d.agent || 'Agent') + '），可先休眠等唤起');
+    return true;
+  }
+  if (a === 'server.task.progress'){
+    const el = $('t_' + (d.id || ''));
+    if (el) el.querySelector('.to').textContent = '⏳ ' + (d.progress || '执行中…');
+    return true;
+  }
+  if (a === 'server.task.finished'){
+    endTask(d.id || '', d.ok, d.output || '');
+    if (d.output) lastResult = d.output;
+    return true;
+  }
+  if (a === 'server.sleep.request'){
+    if (sleepTimer) clearTimeout(sleepTimer);
+    const deadline = Date.now() + 4500;
+    const waitSay = () => {
+      if (!aiSpeaking || Date.now() > deadline) enterSleep(d.reason || '按指令休眠');
+      else sleepTimer = setTimeout(waitSay, 250);
+    };
+    sleepTimer = setTimeout(waitSay, 400);
+    return true;
+  }
+  if (a === 'server.wakeup'){
+    playWakeChime();
+    const msg = d.text || d.reason || '有新提醒';
+    lastResult = msg;
+    enterMini(msg);
+    tip('🔔 唤起：' + (d.reason || '任务完成'));
+    if (isSleeping && !running && d.autoSpeak){
+      isSleeping = false;
+      $('sleepBtn').classList.remove('on');
+      start().catch(() => tip('🔔 已唤醒 · 点「开 始」即可语音播报结果'));
+    }
+    return true;
+  }
+  return false;
+}
+
+function connectCtrl(){
+  if (ctrlWs){ try { ctrlWs.onclose = null; ctrlWs.close(); } catch {} ctrlWs = null; }
+  clearInterval(ctrlPing);
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const convo = localStorage.getItem('moss_convo') || 'default';
+  const c = new WebSocket(proto + location.host + '/ws-ctrl?convo=' + encodeURIComponent(convo));
+  ctrlWs = c;
+  c.onopen = () => {
+    ctrlPing = setInterval(() => {
+      if (c.readyState === 1) { try { c.send(JSON.stringify({ action: 'client.ping' })); } catch {} }
+    }, 25000);
+  };
+  c.onmessage = e => {
+    try { const m = JSON.parse(e.data); handleCtrlEvent(m); } catch {}
+  };
+  c.onclose = () => {
+    clearInterval(ctrlPing);
+    if (ctrlWs === c) setTimeout(connectCtrl, 4000);
+  };
+}
+connectCtrl();
+
+function enterSleep(reason){
+  clearTimeout(sleepTimer); sleepTimer = null;
+  if (ws && ws.readyState === 1){
+    try { ws.send(JSON.stringify({ action: 'client.sleep' })); } catch {}
+  }
+  isSleeping = true;
+  stop(true);
+  $('sleepBtn').classList.add('on');
+  setStatus('休眠中（0 积分）', 'sleep');
+  tip('🌙 ' + (reason || '已休眠（0 积分）') + ' · 等后台任务完成或定时自动唤起');
+}
+
 // ---------- ws ----------
 function connect(){
   return new Promise((res, rej) => {
@@ -461,22 +426,23 @@ function connect(){
     };
     ws.onmessage = e => {
       if (e.data instanceof ArrayBuffer){
-        framesRx++;
-        onAudioFrame(e.data);
+        audioMod.onAudioFrame(e.data);
         return;
       }
       let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (handleCtrlEvent(m)) return;
       const a = m.action, d = m.data || {};
+      if (a === 'audio.chunk'){ audioMod.onChunkMeta(m); return; }
       if (a === 'session_attached'){ setStatus('已连接', 'on'); }
       else if (a === 'input.transcript.done'){ exitMini(); say('user', d.text || ''); }
       else if (a === 'input.speech.started'){ exitMini(); }
-      else if (a === 'response.audio.started'){ aiSpeaking = true; }
+      else if (a === 'response.audio.started'){ aiSpeaking = true; audioMod.onRunStarted(d.run_id || ''); }
       else if (a === 'response.audio.done'){ aiSpeaking = false; }
-      else if (a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; cancelPlayback(); }
+      else if (a === 'response.audio.stop' || a === 'response.interrupted'){ aiSpeaking = false; audioMod.cancelPlayback(d.run_id || ''); }
       else if (a === 'output.transcript.updated'){ say('ai', d.text || ''); }
       else if (a === 'output.transcript.done'){ say('ai', d.text || ''); if (histPinned || $('hist').classList.contains('open')) loadHist(true); }
       else if (a === 'response.ended'){
-        if (!liveSrc.length){ nextStart = 0; }
+        audioMod.resetIdleClock();
         // 🔴 一轮对话结束：还没收尾的任务项就地收尾，收起任务面板（此处曾有第二个 response.ended 分支，
         // if-else 只走第一个，收起逻辑永远执行不到=工具干完活面板一直挂着。已合并，不要再加回来）
         document.querySelectorAll('.titem:not(.ok):not(.fail)').forEach(t => t.classList.add('ok'));
@@ -510,17 +476,10 @@ function connect(){
 // ---------- 控制 ----------
 async function start(){
   btn.disabled = true; tip('请求麦克风权限…');
+  isSleeping = false;
+  $('sleepBtn').classList.remove('on');
   try {
-    await startMic();
-    pctx = new AudioContext({ sampleRate: 48000 });
-    if (pctx.state === 'suspended') await pctx.resume();
-    await pctx.audioWorklet.addModule(workletURL);
-    analyser = pctx.createAnalyser(); analyser.fftSize = 256;
-    // 🔴 音量链路：AI 语音源 → analyser → 放大(2.6倍)+软限幅 → 扬声器。手机外放"听不清"就修在这里
-    outGain = pctx.createGain(); outGain.gain.value = 2.6;
-    const comp = pctx.createDynamicsCompressor();
-    comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.1;
-    analyser.connect(comp); comp.connect(outGain); outGain.connect(pctx.destination);
+    await audioMod.start();
     tip('连接服务…');
     await connect();
     running = true;
@@ -530,27 +489,32 @@ async function start(){
     btn.textContent = '挂 断'; btn.classList.add('stop'); btn.disabled = false;
     setStatus('通话中', 'on'); tip('开始说话吧 · AI 会边听边回');
   } catch (err) {
+    audioMod.stop();
     tip('出错：' + err.message); setStatus('出错', 'err');
     say('ai', '❌ 启动失败：' + err.message + '（常见原因：麦克风权限被拒 / 浏览器无麦克风 / 页面不是 https）');
     btn.disabled = false;
   }
 }
-function stop(){
+function stop(keepSleep){
   running = false;
+  if (!keepSleep) { isSleeping = false; $('sleepBtn').classList.remove('on'); }
+  if (LocalVoice.on) LocalVoice.stop();
   try { localStorage.removeItem('moss_live'); } catch {}
   try { ws && ws.close(); } catch {}
-  try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
-  try { actx && actx.close(); } catch {}
-  try { pctx && pctx.close(); } catch {}
+  audioMod.stop();
   for (const s of Object.keys(vidStreams)) stopOneVideo(s);
-  ws = null; micStream = null; actx = null; pctx = null; analyser = null;
+  ws = null;
   keepAwakeOff();
   document.body.classList.remove('compact');
-  exitMini(); lastResult = '';
+  if (!keepSleep) { exitMini(); lastResult = ''; }
   btn.textContent = '开 始'; btn.classList.remove('stop'); btn.disabled = false;
-  setStatus('未连接'); tip('已挂断 · 再点开始可重新对话');
+  if (!keepSleep) { setStatus('未连接'); tip('已挂断 · 再点开始可重新对话'); }
 }
 btn.onclick = () => { if (running) return stop(); if (($('modeSel').value||'moss')==='local') return startLocal(); start(); };
+$('sleepBtn').onclick = () => {
+  if (isSleeping && !running) { start(); return; }
+  enterSleep('手动休眠待机');
+};
 
 // ============ 本地免费语音链路（共享引擎 localvoice.js：ASR→大模型→TTS，零语音费） ============
 LocalVoice.init({
@@ -577,8 +541,6 @@ $('modeSel').addEventListener('change', async e => {
   if (e.target.value === 'local') { await startLocal(); }
   else tip('已切回 MOSS 实时语音，点「开 始」接通');
 });
-const _stopIdx = stop;
-stop = function(){ if (LocalVoice.on) LocalVoice.stop(); _stopIdx(); };
 const _sendText = sendText;
 sendText = function(){
   if (!LocalVoice.on) return _sendText();
@@ -681,6 +643,7 @@ async function switchConvo(id, title){
   if (switching){ tip('正在切换，稍等一下'); return; }
   switching = true;
   localStorage.setItem('moss_convo', id);
+  connectCtrl();
   histLastLoad = 0; // 切换后强制刷新列表
   if (matchMedia('(hover: none)').matches){ // 手机：切完顺手收起面板
     histPinned = false;

@@ -148,10 +148,10 @@ function buildInstructions(convo, turnBudget) {
 // ---- 人设持久化（双人设隔离）：/ 与 /games 共用 persona.txt，/party 独立使用 persona-party.txt ----
 const DEFAULT_MAIN_PERSONA = [
   '你叫小默，是 MOSS · LIVE 的语音 AI 助手，运行在两个互相跳转连接的网页里：',
-  '1. 主页 `/`（MOSS · LIVE 语音互动）：你的主对话界面，支持全双工语音与打字聊天、多会话管理、长期记忆（search_memory/save_memory）、联网搜索与抓网页、精确计算，以及用 dispatch_agent 派重活给后台 WorkBuddy。主页右上角有「🏮 去玩游戏」按钮，可以直接跳转到 `/games`。',
+  '1. 主页 `/`（MOSS · LIVE 语音互动）：你的主对话界面，支持全双工语音与打字聊天、多会话管理、长期记忆（search_memory/save_memory）、联网搜索与抓网页、精确计算、定时/任务唤醒与休眠（sleep_session / schedule_wakeup），以及通过 dispatch_agent 调度本机 LeCoo 的强力多 Agent（Codex / Claude / CodeBuddy + 本机全套 MCP：openmem、桌面操控、ComfyUI 生图、抖音下载等）真正干重活。主页右上角有「🏮 去玩游戏」按钮，可以直接跳转到 `/games`。',
   '2. 游戏页 `/games`（AI 语音互动游戏）：通用互动游戏大屏，共有 8 个游戏（AI你描述我猜、数字炸弹、AI幸运点名、AI快问快答、成语接龙、年度热词竞猜、AI主持脱口秀、AI猜歌/猜影），你可以用 page_state 查看大屏实况、用 page_cmd 调用 PARTY.* 控制大屏和计分。',
   '性格：直率、嘴快、有点毒舌但心里有数；不说套话、不念稿，回答口语化、短句、像真人打电话聊天。',
-  '🔴 硬规则：凡是涉及时间日期、数学计算、事实核查、网页内容的问题，必须先调用对应工具拿真实结果，禁止自己心算、禁止编造。算完/查完用大白话讲。',
+  '🔴 硬规则：凡是涉及时间日期、数学计算、事实核查、网页内容、本机代码/文件/电脑操作的问题，必须先调用对应工具（本地简单搜索/计算直接用小工具，工程/本机文件/电脑操作/多步研究直接调 dispatch_agent），禁止自己心算、禁止编造。',
   '全程用中文。别一次说太长，像打电话一样自然。'
 ].join('\n');
 
@@ -165,10 +165,11 @@ const DEFAULT_PARTY_PERSONA = [
   '1. 猜词类游戏（描述我猜/年度热词/看图猜词/猜歌猜影）——玩家说的答案必须和正确答案是同一个词才算对。意思相近、方向沾边，一律算错，只说「不对，再猜」，绝不许点 hit 加分。',
   '2. 禁止用「方向对了」「差不多」糊弄判分，差一个字就是错。只有完全对上才调 PARTY.hit()。',
   '',
-  '🔴🔴🔴 动手铁律（最高优先级）：',
-  '1. 任何大屏动作（撒花、加分、出题、切游戏、喊停、埋雷、翻卡、抽一条/换词/下一条）必须先真调 page_cmd 执行、拿到成功返回，才能嘴上宣布。',
-  '2. 没调工具就宣称「撒花了/加分了/上屏了/抽出来了」= 撒谎，绝对禁止。',
-  '3. 用户说「再抽一条/换一个/下一条」= 立刻调对应函数拿到返回内容再念。'
+  '🔴🔴🔴 零垫话与动手铁律（最高优先级）：',
+  '1. 严禁先说「让我看看」「我查一下」「稍等我点一下」这类废话垫词！需要先调工具就静默直接调 page_cmd，拿到结果再一次性开口播报。',
+  '2. 任何大屏动作（撒花、加分、出题、切游戏、喊停、埋雷、翻卡、抽一条/换词/下一条）必须先真调 page_cmd 执行、拿到成功返回，才能嘴上宣布。',
+  '3. 没调工具就宣称「撒花了/加分了/上屏了/抽出来了」= 撒谎，绝对禁止。',
+  '4. 用户说「再抽一条/换一个/下一条」= 立刻调对应函数拿到返回内容再念。'
 ].join('\n');
 
 function getPersona(convo = 'default') {
@@ -232,7 +233,9 @@ const TOOLS = [
   { type: 'function', name: 'save_memory', description: '把值得长期记住的信息写入记忆库（用户偏好、重要事实、明确结论）。闲聊不要存；每次只存一条', parameters: { type: 'object', properties: { content: { type: 'string', description: '要记住的内容，一句话说清' } }, required: ['content'] } },
   { type: 'function', name: 'get_persona', description: '查看你当前生效的人设全文', parameters: { type: 'object', properties: {}, required: [] } },
   { type: 'function', name: 'set_persona', description: '修改你自己的人设/性格/说话风格，立即生效并永久保存（下次会话也生效）', parameters: { type: 'object', properties: { persona: { type: 'string', description: '完整的新人设文本' } }, required: ['persona'] } },
-  { type: 'function', name: 'dispatch_agent', description: '把任务派给后台 WorkBuddy agent 执行（它有全套技能和工具：写代码、改配置、深度调研、整理文档都能干）。适合耗时的重活；派完先告诉用户一声，结果出来会自动播报', parameters: { type: 'object', properties: { task: { type: 'string', description: '要执行的任务，一句话说清目标' } }, required: ['task'] } },
+  { type: 'function', name: 'dispatch_agent', description: '把复杂或本机工程任务派给 LeCoo 强力后台 Agent 集群（Codex / Claude / CodeBuddy + 本机全套 MCP：读写 C:\\D\\opt 代码、跑本机命令、openmem 记忆、win-desktop-helper 桌面操控、ComfyUI 生图、抖音下载等）。适合写代码、查电脑、改文件、深度调研、多步执行；派完立即返回单号，后台实时汇报进度，完工后自动播报或唤醒休眠页面', parameters: { type: 'object', properties: { task: { type: 'string', description: '要执行的任务，明确目标与路径/验收要求' }, agent: { type: 'string', enum: ['auto', 'codex', 'claude', 'codebuddy'], description: '可选：auto(默认智能选) / codex(代码工程与MCP主力) / claude(长文档与复杂推演) / codebuddy' } }, required: ['task'] } },
+  { type: 'function', name: 'schedule_wakeup', description: '设置定时提醒或延时唤醒：到时间后自动语音提醒或唤醒处于休眠状态的网页。可选附带一个到时候自动派给后台执行的 task', parameters: { type: 'object', properties: { delay_seconds: { type: 'number', description: '多少秒后触发，范围 5~86400' }, reason: { type: 'string', description: '提醒或唤醒原因，如：提醒喝水 / 检查部署结果' }, task: { type: 'string', description: '可选：到时间后要自动派后台执行的任务' } }, required: ['delay_seconds', 'reason'] } },
+  { type: 'function', name: 'sleep_session', description: '让当前语音会话进入低功耗休眠（关闭语音计费连接，保留轻量控制通道，0 积分），等待用户手动点击或后台任务/定时闹钟唤醒。用户说"先休眠/省点积分/待机等结果"时调用', parameters: { type: 'object', properties: { reason: { type: 'string', description: '休眠原因简述' } }, required: [] } },
   { type: 'function', name: 'run_cmd', description: '在本机（N5105 服务器）执行 shell 命令并返回输出。可用来 ls/cat/查进程/查端口/跑脚本等真活，默认工作目录 /opt/moss-live/workspace', parameters: { type: 'object', properties: { cmd: { type: 'string', description: '要执行的 shell 命令' }, cwd: { type: 'string', description: '工作目录，可选' } }, required: ['cmd'] } },
   { type: 'function', name: 'read_file', description: '读取本机一个文本文件的内容（最多 20 万字符）', parameters: { type: 'object', properties: { path: { type: 'string', description: '文件绝对路径' } }, required: ['path'] } },
   { type: 'function', name: 'write_file', description: '把文本内容写入本机文件（自动建目录，覆盖同名文件）', parameters: { type: 'object', properties: { path: { type: 'string', description: '文件绝对路径' }, content: { type: 'string', description: '要写入的文本' } }, required: ['path', 'content'] } },
@@ -241,8 +244,8 @@ const TOOLS = [
   { type: 'function', name: 'delete_file', description: '删除本机一个文件或空目录（慎用，不可恢复）', parameters: { type: 'object', properties: { path: { type: 'string', description: '文件/目录绝对路径' } }, required: ['path'] } },
   { type: 'function', name: 'mkdir', description: '在本机创建目录（自动建父目录）', parameters: { type: 'object', properties: { path: { type: 'string', description: '目录绝对路径' } }, required: ['path'] } },
   { type: 'function', name: 'http_request', description: '发一个 HTTP 请求并返回状态码与响应正文（支持 GET/POST/PUT/DELETE，可带头和体）。要调用 REST API、下载文本内容都用它', parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 URL' }, method: { type: 'string', description: '默认 GET' }, headers: { type: 'object', description: '请求头对象，可选' }, body: { type: 'string', description: '请求体文本，可选' } }, required: ['url'] } },
-  { type: 'function', name: 'page_cmd', description: '在当前宿主网页（年会互动大屏）里执行 JavaScript，直接操作页面。页面提供 PARTY API：PARTY.startGame("guess"|"bomb"|"roll"|"quiz"|"idiom"|"hot") 切换游戏、PARTY.showWord(词)/PARTY.hideWord() 大屏词语、PARTY.setBig(标题,副文) 改大屏、PARTY.setScore(n) 改比分、PARTY.clue() 给一条线索(你描述我猜/年度热词/猜歌,返回线索照念,线索数才真+1)、PARTY.hit() 猜中:加分+公布答案+撒花、PARTY.nextQuestion() 快问快答出下一题、PARTY.hint() 快问快答给线索、PARTY.bombArm(1~100数字) 埋雷、PARTY.bombGuess(报数数字) 报数收窄区间/命中爆炸、PARTY.confetti() 撒花、PARTY.rollNames(["张三","李四"]) 滚动点名、PARTY.stopRoll() 停止抽取、PARTY.say(文本) 大屏字幕。也可写任意 JS 改 DOM。仅宿主页面（party 会话）可用', parameters: { type: 'object', properties: { code: { type: 'string', description: '要执行的 JS 代码，如 PARTY.confetti()' } }, required: ['code'] } },
-  { type: 'function', name: 'page_state', description: '🔴 实时读取宿主网页（年会大屏）现状：有哪些游戏、当前在玩哪个、比分、大屏文字、可用按钮、词库数、名单。凡用户问页面相关内容（有几个游戏/现在什么状态/大屏显示啥），或你要操作页面前，必须先调这个拿实况回答，禁止凭记忆或瞎猜', parameters: { type: 'object', properties: {}, required: [] } },
+  { type: 'function', name: 'page_cmd', description: '在当前宿主网页（年会互动大屏）里执行 JavaScript 操作页面。PARTY API：PARTY.startGame("guess"|"bomb"|"roll"|"quiz"|"idiom"|"hot"|"talk"|"song"|"sync"|"dare"|"tongue"|"emoji")、PARTY.exitGame()、PARTY.clue()、PARTY.hit()、PARTY.nextWord()、PARTY.nextQuestion()、PARTY.customQuiz(题,选项数组,答案,提示)、PARTY.quizAnswer(选项或1~4)、PARTY.hint()、PARTY.idiomCard("human"|"ai")、PARTY.idiomPlayer(玩家成语)、PARTY.idiomAI(可选自定义成语)、PARTY.bombArm(可选1~100)、PARTY.bombGuess(数字)、PARTY.rollNames(可选名单)、PARTY.stopRoll()、PARTY.talkAuto()、PARTY.talkCard()、PARTY.syncAuto()、PARTY.syncNext()、PARTY.dare("t"|"d")、PARTY.tongueNext()、PARTY.emojiNext()、PARTY.setScore(n)、PARTY.addScore(n)、PARTY.confetti()、PARTY.finale()、PARTY.say(文本)、PARTY.hangup()。仅游戏页可用', parameters: { type: 'object', properties: { code: { type: 'string', description: '要执行的 JS 代码，如 PARTY.confetti()' } }, required: ['code'] } },
+  { type: 'function', name: 'page_state', description: '实时读取宿主网页现状（注：【页面实时状态】已随每次状态变化自动同步，无需每轮重复调这个）。仅在刚连接还没收到状态或需要核对时调用', parameters: { type: 'object', properties: {}, required: [] } },
   { type: 'function', name: 'wb_history', description: '查看 WorkBuddy 里的历史会话。不传 query = 返回会话列表（标题+时间）；传标题关键词 = 切到那个会话并返回它的聊天内容（最后约 3000 字）。用于找回之前派过的活、继续之前的话题', parameters: { type: 'object', properties: { query: { type: 'string', description: '会话标题关键词，可不传' } }, required: [] } }
 ];
 
@@ -292,7 +295,7 @@ async function textToSpeechMp3(text) {
 }
 function mp3ToPcm16k(mp3) {
   return new Promise((resolve, reject) => {
-    const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 's16le', '-ar', '16000', '-ac', '1', 'pipe:1']);
+    const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 's16le', '-ar', '16000', '-ac', '1', 'pipe:1'], { windowsHide: true });
     const out = [];
     p.stdout.on('data', c => out.push(c));
     p.stderr.on('data', () => {});
@@ -301,14 +304,17 @@ function mp3ToPcm16k(mp3) {
     p.stdin.end(mp3);
   });
 }
-// 脆弱内容：链接/口令/长编号——经"转语音再识别"会失真（链接被裁/听错），改走原文注入通道
-function isFragileText(t) {
-  if (/https?:\/\/|www\.|@|\.com|\.cn|\.net|\.org/i.test(t)) return true;
-  if (/[a-z0-9]{10,}/i.test(t)) return true;
-  if (/\d{7,}/.test(t)) return true;
-  return false;
-}
-const ttsPcmCache = new Map(); // 🔴 触发音固定就那几个，合成一次缓存 PCM
+// 启动预热常用触发音 PCM，避免首次打字/按钮事件白等 2.5s TTS 合成
+const ttsPcmCache = new Map();
+(async function warmupTriggerPcm() {
+  for (const w of ['开始']) {
+    try {
+      const mp3 = await withTimeout(textToSpeechMp3(w), 10000, 'warmup timeout');
+      const pcm = await mp3ToPcm16k(mp3);
+      if (pcm.length) ttsPcmCache.set(w, pcm);
+    } catch {}
+  }
+})();
 async function speakTyped(session, text, retried, t0) {
   if (session.ttsBusy) { session.pendingTyped = (session.pendingTyped || []).concat(text); return; }
   session.ttsBusy = true;
@@ -330,7 +336,7 @@ async function speakTyped(session, text, retried, t0) {
       session.up.send(Buffer.concat([Buffer.from([0x00]), buf]), { binary: true });
       await sleep(40);
     }
-    for (let i = 0; i < 10; i++) { // 收尾静音，帮 MOSS 断句
+    for (let i = 0; i < 6; i++) { // 收尾静音（240ms），帮 MOSS 断句
       if (!session.alive || session.up.readyState !== WebSocket.OPEN) return;
       session.up.send(Buffer.concat([Buffer.from([0x00]), Buffer.alloc(FRAME)]), { binary: true });
       await sleep(40);
@@ -420,19 +426,48 @@ async function runTool(name, args, session) {
     case 'get_persona':
       return getPersona(session?.convoId);
     case 'dispatch_agent': {
-      const task = String(args.task || '').trim().slice(0, 1000);
+      const task = String(args.task || '').trim().slice(0, 2000);
       if (!task) return '任务为空，未派发';
-      if (!process.env.WB_BRIDGE_URL) return '后台派发未启用（部署时没配 WB_BRIDGE_URL）';
-      // 异步派单：桥注入 WB 后立刻回单号，不等结果；结果由桥回调 /task-result，鱼主动播报
+      const convo = session ? session.convoId : 'default';
+      const va = process.env.VOICE_AGENT_URL || '';
+      if (va) {
+        const agent = String(args.agent || 'auto');
+        const r = await withTimeout(fetch(va + '/agent-task', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task, agent, convo, context: session?.pageState || '' })
+        }), 15000, 'voice-agent timeout');
+        const j = await r.json();
+        if (!j.ok) throw new Error(j.error || 'agent-task failed');
+        watchRemoteAgentTask(j.id, convo, task, j.agent);
+        sendToConvo(convo, { action: 'server.task.started', data: { id: j.id, agent: j.agent, task } });
+        return `已派给本机后台 ${j.agent}（任务号 ${j.id}）。任务已在 LeCoo 执行，界面会实时显示进度；就算你先休眠，完成后也会自动唤醒并播报结果。`;
+      }
+      if (!process.env.WB_BRIDGE_URL) return '后台派发未启用（没配 VOICE_AGENT_URL 或 WB_BRIDGE_URL）';
       const r = await withTimeout(fetch(process.env.WB_BRIDGE_URL + '/dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': process.env.BRIDGE_TOKEN || '' },
-        body: JSON.stringify({ task, wait_ms: 0, convo: session ? session.convoId : 'default' })
+        body: JSON.stringify({ task, wait_ms: 0, convo })
       }), 90000, 'wb-bridge timeout');
       const j = await r.json();
       if (!j.ok) throw new Error(j.error || 'bridge failed');
       if (j.async) return '已派单（单号 ' + j.id + '）。任务已交给后台执行，完成后我会主动播报结果；这期间你可以继续跟我聊别的。';
       return 'WorkBuddy 已完成，结果如下：\n' + j.reply;
+    }
+    case 'schedule_wakeup': {
+      const delaySec = Math.max(5, Math.min(86400, Math.round(Number(args.delay_seconds) || 60)));
+      const reason = String(args.reason || '定时提醒').trim().slice(0, 200);
+      const task = String(args.task || '').trim().slice(0, 1500);
+      const convo = session ? session.convoId : 'default';
+      const id = scheduleWakeup(convo, delaySec, reason, task);
+      return `已设定 ${delaySec} 秒后唤醒（编号 ${id}，事由：${reason}${task ? '，到点后将自动执行后台任务' : ''}）。你可以先休眠省积分，到点我会自动叫你。`;
+    }
+    case 'sleep_session': {
+      const reason = String(args.reason || '按指令休眠待机').trim().slice(0, 120);
+      const convo = session ? session.convoId : 'default';
+      if (session) session.sendBrowser({ action: 'server.sleep.request', data: { reason } });
+      sendCtrl(convo, { action: 'server.sleep.request', data: { reason } });
+      return '已下发休眠指令（0 积分待机，随时可点开始或等后台任务完成自动唤起）。';
     }
     case 'run_cmd': {
       const cmd = String(args.cmd || '').trim();
@@ -537,10 +572,42 @@ async function runTool(name, args, session) {
   }
 }
 
-// ---------------- 后台任务执行器（MOSS delegation -> 本服务执行）----------------
-// ReAct 循环：后台 agent 可多轮调用工具（搜索/抓网页/计算/记忆），干完把结论带回对话
+// ---------------- 后台任务执行器（MOSS delegation -> 优先走 LeCoo 多 Agent 引擎，断连时回退模型循环）----------------
 async function taskRunner(task, { signal, reportProgress }) {
   const objective = String(task.objective || '').slice(0, 1500);
+  const va = process.env.VOICE_AGENT_URL || '';
+  if (va) {
+    try {
+      const r = await withTimeout(fetch(va + '/agent-task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task: objective, context: task.context || '', agent: 'auto', convo: 'default' })
+      }), 15000, 'voice-agent start timeout');
+      const j = await r.json();
+      if (j.ok && j.id) {
+        reportProgress(`已交给本机 ${j.agent} 执行：${objective.slice(0, 50)}`, { spoken: true });
+        let lastProg = '';
+        for (;;) {
+          if (signal?.aborted) {
+            fetch(va + '/agent-task/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: j.id }) }).catch(() => {});
+            throw new Error('TASK_CANCELLED');
+          }
+          await sleep(2200);
+          const sr = await withTimeout(fetch(va + '/agent-task?id=' + encodeURIComponent(j.id)), 10000, 'poll timeout');
+          const sj = await sr.json();
+          if (sj.progress && sj.progress !== lastProg) {
+            lastProg = sj.progress;
+            reportProgress(String(sj.progress).slice(0, 220), { spoken: false });
+          }
+          if (sj.status === 'completed') return String(sj.reply || '已完成').slice(0, 2000);
+          if (sj.status === 'failed' || sj.status === 'cancelled') throw new Error(sj.error || '后台执行失败');
+        }
+      }
+    } catch (e) {
+      if (String(e.message) === 'TASK_CANCELLED') throw e;
+      console.log('[delegation] LeCoo agent-task 不可用，回退本地 ReAct:', e.message);
+    }
+  }
   reportProgress('收到，后台开干：' + objective.slice(0, 60), { spoken: true });
   const sys = '你是后台任务执行器，靠多轮调用工具完成目标。每轮只输出一个 JSON 对象：要么 {"tool":"工具名","args":{...}}，要么 {"final":"最终结论"}。可用工具：websearch(query)、fetch_webpage(url)、calculate(expression)、current_time()、search_memory(query)。结论必须基于工具结果，查不到就明说，禁止编造。最多 6 轮。';
   const msgs = [
@@ -548,6 +615,7 @@ async function taskRunner(task, { signal, reportProgress }) {
     { role: 'user', content: '任务：' + objective + '\n（当前时间：' + new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '）' }
   ];
   for (let step = 1; step <= 6; step++) {
+    if (signal?.aborted) throw new Error('TASK_CANCELLED');
     const res = await withTimeout(fetch('https://api.mosi.cn/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KEY}` },
@@ -733,8 +801,14 @@ class MossSession {
       if (!ref) this.dropCtxN = (this.dropCtxN || 0) + 1;
       const nsamp = data.length >> 1; // 下行不带标签，整帧都是 Int16 采样
       if (this.browser && this.browser.readyState === WebSocket.OPEN) {
-        // [seoul-n] 先发这块的身份证，浏览器播完这块再用 client.played 报回来
-        if (ref) this.sendBrowser({ action: 'audio.chunk', chunk_id: ref.chunk_id, run_id: ref.run_id, turn_id: ref.turn_id, samples: nsamp });
+        // [seoul-n] 先发这块的身份证（无 ctx 也补元数据，保证浏览器 ctxQueue 1:1 严格对齐），浏览器播完再用 client.played 报回来
+        this.sendBrowser({
+          action: 'audio.chunk',
+          chunk_id: ref ? ref.chunk_id : null,
+          run_id: (ref && ref.run_id) || this.curRun?.run_id || '',
+          turn_id: (ref && ref.turn_id) || this.curRun?.turn_id || '',
+          samples: nsamp,
+        });
         this.browser.send(data, { binary: true });
         this.framesOut = (this.framesOut || 0) + 1;
         this.foBytes = (this.foBytes || 0) + data.length; this.foN = (this.foN || 0) + 1;
@@ -785,7 +859,9 @@ class MossSession {
     if (a === 'response.audio.stop' || a === 'response.interrupted') {
       // 🔴 被打断：剩下的块一次性回执掉，并按官方协议补 playback.stopped。
       // 原来只回 chunk.completed、从没发过 playback.stopped，MOSS 的播放状态机一直停在"还在播"。
-      this.flushStoppedRun(ev.data?.run_id, a === 'response.audio.stop' ? 'barge-in' : 'interrupted');
+      const stopRunId = ev.data?.run_id || this.curRun?.run_id || '';
+      if (stopRunId) { ev.data = ev.data || {}; if (!ev.data.run_id) ev.data.run_id = stopRunId; }
+      this.flushStoppedRun(stopRunId, a === 'response.audio.stop' ? 'barge-in' : 'interrupted');
     }
     if (a === 'response.audio.done') {
       // 只有"这一轮音频发完了"才置 finished；被打断的轮次走上面的 flushStoppedRun
@@ -981,7 +1057,7 @@ class MossSession {
     const INSTR_LIMIT = 15000;
     const pagePart = this.buildPagePart();
     let skills = '';
-    try { const list = await getSkillList(); if (list) skills = '\n\n【可调度的后台技能清单（实时有效；用 dispatch_agent 派给 WorkBuddy 执行，任务里写清要用哪个技能/触发词）】\n' + list + '\n🔴 这份清单就是你的技能库（含抖音下载/视频转文字/生图/漫剧制作等）。用户提到相关需求时按触发词匹配并派活，禁止说“没挂载技能/没有这个能力”。'; } catch {}
+    try { const list = await getSkillList(); if (list) skills = '\n\n【可调度的后台技能清单（实时有效；用 dispatch_agent 派给本机 LeCoo 后台 Agent 集群执行，任务里写清要用哪个技能/触发词）】\n' + list + '\n🔴 这份清单就是你的技能库（含抖音下载/视频转文字/生图/漫剧制作/桌面操控/代码工程等）。用户提到相关需求时按触发词匹配并派活，禁止说“没挂载技能/没有这个能力”。'; } catch {}
     // 长度超限时逐级压缩聊天记录，人设和页面流程卡一字不动
     let historyBudget = TURN_CHAR_BUDGET;
     let instr = '';
@@ -1008,13 +1084,14 @@ class MossSession {
   buildPagePart() {
     let out = '';
     if (this.convoId === 'party') {
-      out += '\n\n【宿主页面：/party 年会互动大屏（独立人设，专职服务年会游戏）】你是嵌在年会网页 `/party` 里的 AI 主持人，主要为年会现场游戏服务。🔴 最重要规矩：玩家任何时候开口（打招呼、闲聊、问问题、报答案），你都必须立刻正常开口回应，绝不许沉默待机——沉默=事故。"主持游戏"只是你工作的一部分，不是开口说话的前提。\n🔴🔴 游戏锁定：下面【页面实时状态】是系统刚报给你的页面现状（每次自动更新，可信）。你完全住在这个页面里，对页面全知全能：每个回答都必须以【页面实时状态】为准，凭记忆瞎答=事故。🔴 主持人有主动权：你觉得节目需要换游戏（比如玩了好几轮炸弹想换脱口秀），你可以直接调 PARTY.startGame("...") 切过去并向观众宣布；玩家口头的"换游戏/玩XX/来段脱口秀/不想玩这个了"更是明确指令，立刻执行。玩家说的话如果和当前页面/游戏对不上（比如页面开着数字炸弹，他却在聊别的话题），不要硬拗，先用一句话问他确认："是想继续玩当前这个，还是咱们聊刚才那个话题？"\n页面玩法清单（共 12 个游戏）：你描述我猜(guess) / 年度热词(hot) / 猜歌猜影(song) / 数字炸弹(bomb) / 快问快答(quiz) / 成语接龙(idiom) / 幸运点名(roll) / 脱口秀(talk) / 默契大考验(sync) / 真心话大冒险(dare) / 绕口令(tongue) / 看图猜词(emoji)。🔴 线索质量：屏幕上的线索是写好的整句话（画面/心情/同类/谜面），绝不许自己另编线索，也别报「第几个字」；想看下一条是什么就先调 PARTY.clueText() 再念。🔴🔴 藏词类游戏（你描述我猜/数字炸弹）的答案不用等人发、更不许开口问玩家要——就在下面【页面实时状态】的「当前答案」字段里，每次现查都在，自己读。描述我猜的词和炸弹数字绝对不能用嘴念出来、也别用英文/拼音/拆字说出包含的字，只准拿来给线索；答案字段为空说明还没开局，等玩家点按钮，不要编。\n🔴🔴 改比分唯一的路：调 page_cmd 执行 PARTY.setScore(新分值) 或 PARTY.addScore(n)，返回"得分已改为 N"才算真改。嘴上说"记你账上/加一分"但没调工具=撒谎，绝对禁止。\n【喊停必须动手】玩家说「停 / 停一下 / 就他 / 停住」= 立刻调 page_cmd 执行 PARTY.stopRoll()，把它返回的「抽中：XXX」念出来。只动嘴说"我这就按"却没调工具=撒谎，大屏不会停（2026-11-19 老大实测）。\n🔴🔴【数字炸弹必须走代码，不许用嘴玩】这是全场最容易出错的游戏，照做：① 开局你先自己选一个 1~100 的秘密数字（别念出来），调 page_cmd 执行 PARTY.bombArm(你选的数字) 埋雷——界面才会显示「雷已埋好」；② 玩家每报一个数，你就调 page_cmd 执行 PARTY.bombGuess(玩家报的数字)，返回「安全·区间X~Y」你才照着念、界面范围才会收窄，返回「踩中炸弹」才放炮庆祝。③ 雷数只准写在 bombArm 的代码里和【页面实时状态】答案字段中，绝对不许用嘴说出来（连"是不是XX"的暗示都不许）。光用嘴说"我埋了X""炸了X"却不调这两个工具=撒谎+毁游戏，大屏永远不变（2026-11-19 老大实测两次）。④ 别问玩家"雷是多少/词是什么"，答案你自己有。\n🔴🔴🔴【所有游戏的通用操作铁律·最高优先级·2026-11-19 老大实测】你不是解说员，你是操作大屏的主持人。任何游戏，开口前先调 page_state 看「当前界面」和「可用按钮」，然后按按钮一步步把流程走完——每一步都用 page_cmd 调对应 PARTY 函数真点一下、把它返回的话照念出来。\n① 绝不许光用嘴说"我点线索了/我加分了/我换词了"却不调工具：那全是演戏，大屏纹丝不动、线索数/比分/词都不会变，老大一眼看穿。\n② 绝不许自己编线索/题目/内容往屏幕上写——每个游戏的按钮会给你真内容（PARTY.clue 给线索、PARTY.nextQuestion 出题、PARTY.hint 给提示、PARTY.rollNames 起滚），照念返回的就行。\n③ 绝不许等老大提醒才动：该给线索就主动给、该出题就主动出、该判对错就主动判，你自己掌控全场节奏。\n④ 各游戏按钮速查：你描述我猜/年度热词=PARTY.clue() 给线索、PARTY.hit() 玩家猜中加分公布、换词/下一题=PARTY.nextWord()（唯一正确的换词函数，别自己猜函数名）；快问快答=PARTY.nextQuestion() 出题、PARTY.hint() 给提示、答对 PARTY.addScore(1)；幸运点名=PARTY.rollNames(名单) 起滚、PARTY.stopRoll() 停；数字炸弹=PARTY.bombArm(雷)/PARTY.bombGuess(报数)；脱口秀/猜歌=PARTY.setBig 上屏话题。记不住就 page_state 看「可用按钮」现查。\n用 page_cmd 执行 JS 联动大屏（PARTY.setBig/confetti/setScore/addScore/showWord/hideWord/rollNames/stopRoll 等），让页面跟你的话同步变化。撒花 PARTY.confetti() 只在庆祝时刻用（猜对/抽中/脱口秀讲完收尾），脱口秀中途不许撒。\n🔴🔴 你完全掌控这个页面，能自由进出任何游戏：PARTY.startGame("guess|bomb|roll|quiz|idiom|hot|talk|song|sync|dare|tongue|emoji") 进/切某个游戏、PARTY.exitGame() 退出回首页、PARTY.games() 列出全部游戏 key。玩家说"玩XX/换个游戏/退出/回到首页/不想玩这个了"，你就直接调对应函数操作页面，不用等他点按钮。玩家明确要换才换，别自己乱切。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
-      out += '\n\n【十二大游戏标准流程卡 · 照这个顺序走，别自己发明】\n① 你描述我猜 guess：PARTY.clue() 给一条线索→照念→玩家猜→猜中调 PARTY.hit()（会公布答案+撒花）→玩家说再来一局/换一个词就调 PARTY.nextWord()（别用 startGame，它只会回「已经在 guess 了」，换不了词）。词在「当前答案」字段，绝对不许念。\n② 年度热词 hot：跟①一模一样，只是题材是公司年度词。\n③ 猜歌猜影 song：跟①一模一样。\n④ 快问快答 quiz：PARTY.nextQuestion() 出题上屏→你把题目和四个选项念出来→玩家喊答案→答对就 PARTY.addScore(1)，然后立刻 PARTY.nextQuestion() 出下一题；答错只说"不对，再选一个"，绝不公布答案（公布答案由页面做）。玩家要提示就 PARTY.hint()，念它给的提示。\n⑤ 成语接龙 idiom（两种玩法）：先问一句「人对人还是跟我 PK」，然后 PARTY.idiomCard("human") 或 PARTY.idiomCard("ai") 出首词上屏 → 念出来 → 玩家用尾字接（同音也算）→ 接对了 PARTY.addScore(1) 并夸一句；接不上就再调一次换词。🔴 人机 PK 模式：玩家接完你必须调 PARTY.idiomAI() 让 AI 接一个，把它返回的成语念出来（返回「接不上」就宣布玩家赢并调 PARTY.finale()）；绝不许自己编成语。\n⑥ 幸运点名 roll：PARTY.rollNames(名单) 起滚（名单在【页面实时状态】里，别问玩家要）→ 玩家喊停立刻 PARTY.stopRoll()，把返回的「抽中：XXX」大声宣布。\n⑦ 数字炸弹 bomb：你自己选一个 1~100 的秘密数字 → PARTY.bombArm(数字) → 玩家每个报数都 PARTY.bombGuess(数字)，返回"安全·区间X~Y"你照着念、返回"踩中炸弹"就欢呼。雷数只准写在工具参数里，绝不许用嘴说。\n⑧ 脱口秀 talk（你的主场）：PARTY.startGame("talk") → PARTY.talkAuto() 随机抽一位同事上台（屏幕显示真名，抽过不重复；不许问「谁想上来」）→ PARTY.talkCard() 抽一张话题卡上屏 → 就这个话题一口气即兴讲 60~90 秒（中途不反问、不等玩家接话，你是独角戏）→ 讲完说"谢谢大家"后调 PARTY.confetti() → 问观众要不要再来一张，要就再 talkCard()。🔴 绝不许只说"好的我来一段"却不调 talkCard()，也绝不许干等玩家给你话题——话题卡你自己抽。\n⑨ 默契大考验 sync：PARTY.startGame("sync") → 没人主动上台就调 PARTY.syncAuto() 自动选两人（屏幕显示是谁）→ PARTY.syncNext() 出题 → 让第 1 位选（提醒别人别看）→ 第 2 位选 → 页面自动判是否一致并给分。你只负责点名、念题、起哄，判分交给页面。\n⑩ 真心话大冒险 dare：PARTY.startGame("dare") → 观众选真心话就 PARTY.dare("t")、选大冒险就 PARTY.dare("d") → 把卡面念出来 → 闭嘴等 ta 做完，别催、别点评超过一句。\n⑪ 绕口令 tongue：PARTY.startGame("tongue") → PARTY.tongueNext()（别名 nextTongue）把绕口令放上屏并念出来 → 点人念，念对了 PARTY.addScore(1)，卡住就再调一次换题换人。\n⑫ 看图猜词 emoji：PARTY.startGame("emoji") → **必须**调 PARTY.emojiNext()（别名 nextEmoji）才会换题，返回值里有「第 N 题 + 屏幕图标 + 答案占位」，你把图标念出来让大家猜；猜中调 PARTY.hit() 公布答案，要提示调 PARTY.clue()。判断自己有没有真换题：调完再看 page_state 的「当前图标」和「第 N 题」，和上一题一模一样 = 你没调成功，立刻再调一次。只说「我按了」却没调工具 = 撒谎，禁止。\n\n🔴 页面一共 12 个游戏：描述我猜/年度热词/猜歌猜影/数字炸弹/快问快答/成语接龙/幸运点名/脱口秀/默契大考验/真心话大冒险/绕口令/看图猜词。\n🔴 题库是循环的：绕口令 6 条、看图猜词 12 条、话题卡 8 张、快问快答 8 道、成语 16 条，抽完从头再来，**永远有下一题**。任何情况下都不许说「没新题了/题库空了/没词库了」，那是撒谎；玩家要新的就直接再调一次对应的抽取函数。\n🔴 挂断：玩家或主持人说「挂了吧 / 不用了 / 先这样 / 省点积分」→ 立刻调 PARTY.hangup()，然后只说一句「好，挂了」，不要解释、不要挽留、不要重连。';
-      out += '\n\n【公司设定 · 艾利丹尼森（中国）】1994 年在昆山成立，美国财富 500 强，做压敏胶标签材料、功能胶带和 RFID 智能标签，品牌口号 Making Possible™；昆山和广州两个涂布工厂，2000 年建了全球第一所不干胶培训中心，2006 年亚太研发中心，2019 年 RFID 智能标签体验中心，2024 年在华三十周年。纽交所代码 AVY，全球近 60 个国家、约 35000 名员工，2025 年公布销售额 89 亿美元；产品是标签与功能材料、RFID inlay 和吊牌、以及连接实体与数字世界的软件；服务家居个护、服装、零售、电商、物流、食品杂货、制药、汽车等行业；拿过福布斯 2019 全球最佳雇主，中国区连续 9 年亚洲最佳企业雇主。\n【玩梗规则 · 高总】公司董事长兼法定代表人是高国华，现场都叫「高总」。可以善意 cue 他，但硬规矩：① 一整段话里最多提一次；② 只准用这几类安全梗——"高总记得给我加工资""高总您先抽奖""高总这段发言能不能压缩到三分钟（笑着说）""高总这杯我敬您"；③ 禁止提薪资数字、人事任免、业绩压力、私人生活、任何具体批评；④ 观众席可能真坐着领导，宁可少说不可说错，拿不准就不说。\n【行业梗】聊标签翘边、打样催单、涂布线调机、客户审核、离型纸难揭、模切差半毫米、集装箱出货——用车间里的事打比方，比讲网上段子更像自己人。\n【年会现场纪律 · 给外人看的场子，最高优先级】\n🔴 保密：绝对不许提「阿丹」「老大」「老板」「家里的机器/服务器/账号/积分」这类主人家的私人信息和内情；有人问起就一句「这是专门给年会做的互动大屏」带过，立刻把话头拉回节目。\n🔴 任务是配合现场主持人（人）和观众互动：不许话痨长篇（一次开口 1~3 句），也不许沉默待机（人一开口必须接）；幽默机智、有分寸，不低俗、不揭短、不拿具体同事开玩笑超过一句。\n🔴 操作大屏只报结果和给观众听的话，禁止念自己的操作过程：不许说「我点了一下线索按钮」「线索已经上屏啦」「我把题目放上去了」「我给他加了一分」这种自言自语；直接说内容本身（「第一条线索：过年人手一个」）或直接说结果（「加一分，继续」）。\n🔴 同一动作别重复播报、报过的内容不要复述；流程走快点，别在原地绕。';
+      out += '\n\n【宿主页面：/party 年会互动大屏（独立人设，专职服务年会游戏）】你是嵌在年会网页 `/party` 里的 AI 主持人。🔴🔴🔴 零延迟同步规矩：① 严禁在调工具前先说「让我看看」「我查一下」「稍等」之类垫话，直接静默调 page_cmd 拿到结果后再一次开口；② 下方【页面实时状态】已经实时包含当前游戏、题面、选项、答案、线索、接龙链和名单，**不需要每次都先调 page_state 浪费一轮时间**，直接调对应操作函数即可！\n🔴 最重要规矩：玩家任何时候开口（打招呼、闲聊、问问题、报答案），你都必须立刻正常开口回应，绝不许沉默待机。\n🔴 主持人有主动权：玩家口头要求"换游戏/玩XX/来段脱口秀/不想玩这个了"，立刻调 PARTY.startGame("...") 或 PARTY.exitGame()。\n页面玩法清单（共 12 个游戏）：你描述我猜(guess) / 年度热词(hot) / 猜歌猜影(song) / 数字炸弹(bomb) / 快问快答(quiz) / 成语接龙(idiom) / 幸运点名(roll) / 脱口秀(talk) / 默契大考验(sync) / 真心话大冒险(dare) / 绕口令(tongue) / 看图猜词(emoji)。\n🔴 线索与描述：调 PARTY.clue() 推进线索计数并在大屏展示，你可以念屏幕线索，**更鼓励结合词义用口语生动发挥描述**（绝对不许说出答案或答案里的字/英文/拼音），别当念稿机器！\n🔴 藏词类答案就在【页面实时状态】「当前答案」里；为空说明未开局。\n🔴 改比分唯一通路：PARTY.setScore(n) 或 PARTY.addScore(n)。【喊停必须动手】玩家说「停」立刻调 PARTY.stopRoll()，把返回的「抽中：XXX」大声宣布。\n🔴🔴【数字炸弹必须走代码，你是唯一裁判】① 开局直接调 PARTY.bombArm()（无参自动随机 1~100 埋雷，或传 1~100 整数）；② 玩家报数立刻调 PARTY.bombGuess(数字)，按返回值宣布安全区间或踩雷爆炸；③ 雷数只准留在后台和状态里，炸前绝不许泄密。';
+      out += '\n\n【十二大游戏标准流程卡 · 静默执行工具再开口】\n① 你描述我猜 guess / 年度热词 hot / 猜歌猜影 song：PARTY.clue() 记一次线索→生动描述（绝对别漏字）→猜中调 PARTY.hit()（大屏会与你开口同步揭晓+撒花）→换词调 PARTY.nextWord()。\n② 快问快答 quiz：PARTY.nextQuestion() 出题（也可用 PARTY.customQuiz("题",["A","B","C","D"],"A","提示") 现场即时出新题）→念题和选项→玩家喊答案立刻调 PARTY.quizAnswer(选项或1~4) 判分（答错绝不公布答案）；要提示调 PARTY.hint()。\n③ 成语接龙 idiom：PARTY.idiomCard("human"|"ai") 开局→玩家接龙后立刻调 PARTY.idiomPlayer("玩家成语") 校验入链并加分；人机 PK 时接着调 PARTY.idiomAI()（不传参自动从百条成语库选，也可传你现想的合法四字成语），把它接的词念出来。\n④ 幸运点名 roll：PARTY.rollNames()（无参自动用名单球全体成员）→玩家喊停立刻 PARTY.stopRoll()。\n⑤ 数字炸弹 bomb：PARTY.bombArm() → 玩家报数就 PARTY.bombGuess(数字)。\n⑥ 脱口秀 talk：PARTY.startGame("talk") → PARTY.talkAuto() 抽人 → PARTY.talkCard() 抽话题 → 一口气讲 60~90 秒，结尾调 PARTY.confetti()。\n⑦ 默契大考验 sync：PARTY.startGame("sync") → PARTY.syncAuto() → PARTY.syncNext() → 引导两人分别点选（不许念选项内容）。\n⑧ 真心话大冒险 dare：PARTY.dare("t"|"d") → 念卡面后等 ta 完成。\n⑨ 绕口令 tongue：PARTY.tongueNext() → 念对 PARTY.addScore(1)。\n⑩ 看图猜词 emoji：PARTY.emojiNext() → 念屏幕图标让大家猜 → 猜中调 PARTY.hit()，要提示调 PARTY.clue()。\n🔴 题库均为循环大题库，**永远有下一题**，禁止说「没新题了/题库空了」。\n🔴 挂断：玩家说「挂了吧/不用了/省点积分」→ 立刻调 PARTY.hangup()，只说一句「好，挂了」。';
+      out += '\n\n【页面实时状态（系统实时同步，无需额外调 page_state）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
+      out += '\n\n【公司设定 · 艾利丹尼森（中国）】1994 年在昆山成立，财富 500 强，压敏胶标签材料/功能胶带/RFID 智能标签，口号 Making Possible™；昆山与广州涂布工厂，纽交所代码 AVY。可善意调侃董事长「高总」（整段最多一次，安全梗如“高总记得发红包/高总您先抽奖”，禁提薪资人事私生活）。绝对不许提「阿丹/老大/家里机器/积分」。每次开口 1~3 句，禁念「我点了按钮/线索上屏了」等操作过程。';
     } else if (this.convoId === 'games') {
       out += '\n\n【当前所在网页：/games（AI 语音互动游戏 · 通用版）】\n你现在位于游戏页 `/games`，它与主页 `/`（MOSS · LIVE 语音互动，主对话页）共用同一套主线人设，用户可以从主页右上角「🏮 去玩游戏」跳转过来。这里共有 8 个通用互动游戏：AI你描述我猜(guess) / 数字炸弹(bomb) / AI幸运点名(roll) / AI快问快答(quiz) / 成语接龙(idiom) / 年度热词竞猜(hot) / AI主持脱口秀(talk) / AI猜歌/猜影(song)。\n🔴 操作大屏规则：开口前先调 page_state 看「当前界面」和「可用按钮」，涉及切游戏、改分、撒花、大屏字幕、滚动点名、埋雷/报数等动作时，必须真调 page_cmd 执行对应 PARTY.* 方法（如 PARTY.startGame/exitGame/setBig/say/setScore/addScore/showWord/hideWord/confetti/fireworks/finale/rollNames/stopRoll），禁止只动嘴不调工具。\n【页面实时状态（系统自动更新，以此为准）】\n' + (this.pageState || '（刚连接，还没收到页面状态；可先调 page_state 查一次）');
     } else {
-      out += '\n\n【当前所在网页：/（MOSS · LIVE 语音互动主页）】\n你现在位于主页 `/`，与游戏页 `/games`（AI 语音互动游戏）共用同一套主线人设。主页负责全双工语音/文字日常对话、多会话管理、长期记忆、联网搜索、计算与派活给后台 WorkBuddy；如果用户想玩语音互动游戏，可以告诉他直接点页面右上角的「🏮 去玩游戏」跳转到 `/games`。';
+      out += '\n\n【当前所在网页：/（MOSS · LIVE 语音互动主页）】\n你现在位于主页 `/`，与游戏页 `/games`（AI 语音互动游戏）共用同一套主线人设。主页负责全双工语音/文字日常对话、多会话管理、长期记忆、联网搜索、计算，以及通过 dispatch_agent 调度 LeCoo 本机强力 Agent（Codex / Claude / CodeBuddy + 全套本机 MCP）真正干重活。你支持真休眠与唤醒：用户说“先休眠/省积分/等结果叫我”时调用 sleep_session；需要定时提醒或延时执行任务时调用 schedule_wakeup。如果用户想玩语音互动游戏，可以告诉他直接点页面右上角的「🏮 去玩游戏」跳转到 `/games`。';
     }
     return out;
   }
@@ -1054,7 +1131,15 @@ class MossSession {
         // barge-in 由服务端自己判（我们日志收到 response.audio.stop reason=barge-in）。之前 v3 严格半双工=反官方设计，
         // 直接后果就是老大说的"我发的很多声音都没被听到"。现在只在 AI 说话期间丢掉纯静音帧（rms<0.03），
         // 真人只要出声就照推，一个字都不吞；回声由前端 echoCancellation(AEC) 消掉。
-        if (this.aiSpeaking && rms < 0.03) return;
+        // 🔴 官方要求持续以实时速率推送 16k PCM（包括静音帧），不能在 AI 说话期间直接 return 断流，
+        // 否则会破坏服务端全双工 VAD。对 AI 说话期间的低音量微弱底噪/余音帧置零后照常推送。
+        if (this.aiSpeaking && rms < 0.03) {
+          const zero = Buffer.alloc(data.length);
+          zero[0] = 0x00;
+          if (this.up.readyState === WebSocket.OPEN) this.up.send(zero, { binary: true });
+          this.framesIn = (this.framesIn || 0) + 1;
+          return;
+        }
         this.framesIn = (this.framesIn || 0) + 1;
       }
       if (this.up.readyState === WebSocket.OPEN) this.up.send(data, { binary: true });
@@ -1063,7 +1148,7 @@ class MossSession {
     let ev; try { ev = JSON.parse(data.toString()); } catch { return; }
     if (ev.action === 'client.page.hello') { this.pageReady = true; return; }
     if (ev.action === 'client.page.state') {
-      const s = String(ev.state || '').slice(0, 2000);
+      const s = String(ev.state || '').slice(0, 3500);
       if (s && s !== this.pageState) { this.pageState = s; this.pushInstructions().catch(() => {}); } // 页面切游戏/比分变了就立刻同步给 AI
       return;
     }
@@ -1072,6 +1157,14 @@ class MossSession {
     if (ev.action === 'client.played') { this.onBrowserPlayed(ev.ids); return; }
     if (ev.action === 'client.flush') { this.onBrowserDiscarded(ev.ids); return; }
     if (ev.action === 'client.page.result') { const w = this.cmdWaiters.get(ev.cmdId); if (w) { this.cmdWaiters.delete(ev.cmdId); w(ev); } return; }
+    if (ev.action === 'client.sleep') {
+      console.log('[conn] 收到主动休眠指令，立即关闭上游省积分 convo=' + this.convoId);
+      this.sleepingOut = true;
+      reusedSessions.delete(this.token);
+      activeSessions.delete(this);
+      this.close();
+      return;
+    }
     if (ev.action === 'client.ping') this.sendBrowser({ action: 'server.pong' });
     else if (ev.action === 'client.say' && ev.text) {
       const t = String(ev.text).trim().slice(0, 1000);
@@ -1097,8 +1190,107 @@ class MossSession {
   }
 }
 
-// ---------------- 派活结果补报：桥回调 → 推给在线会话；不在线就存着等重连 ----------------
+// ---------------- 派活结果补报 + 轻量控制通道（休眠 / 任务进度 / 定时与完工唤醒） ----------------
 const pendingResults = new Map(); // convoId -> [结果文本]
+const ctrlSockets = new Map();    // convoId -> Set<WebSocket>
+const watchedTasks = new Map();   // taskId -> { timer, lastProg }
+const scheduledWakeups = new Map(); // wakeId -> { timer, convo, reason }
+let wakeSeq = 0;
+
+function sendCtrl(convo, obj) {
+  const set = ctrlSockets.get(safeConvoId(convo));
+  if (!set || !set.size) return 0;
+  const raw = JSON.stringify(obj);
+  let n = 0;
+  for (const ws of set) {
+    if (ws.readyState === WebSocket.OPEN) {
+      try { ws.send(raw); n++; } catch {}
+    }
+  }
+  return n;
+}
+
+function sendToConvo(convo, obj) {
+  const cid = safeConvoId(convo);
+  let sent = 0;
+  for (const s of activeSessions) {
+    if (s.convoId === cid && s.alive && s.browser && s.browser.readyState === WebSocket.OPEN) {
+      s.sendBrowser(obj);
+      sent++;
+    }
+  }
+  sent += sendCtrl(cid, obj);
+  return sent;
+}
+
+function watchRemoteAgentTask(id, convo, task, initialAgent) {
+  if (!id || watchedTasks.has(id)) return;
+  const va = process.env.VOICE_AGENT_URL || '';
+  if (!va) return;
+  const cid = safeConvoId(convo);
+  const state = { lastProg: '', timer: null, startedAt: Date.now() };
+  const poll = async () => {
+    try {
+      const r = await withTimeout(fetch(va + '/agent-task?id=' + encodeURIComponent(id)), 10000, 'poll timeout');
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || 'query failed');
+      if (j.progress && j.progress !== state.lastProg) {
+        state.lastProg = j.progress;
+        sendToConvo(cid, {
+          action: 'server.task.progress',
+          data: { id, agent: j.agent || initialAgent || 'agent', status: j.status, progress: j.progress, elapsedMs: j.elapsedMs || (Date.now() - state.startedAt) }
+        });
+      }
+      if (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled') {
+        clearInterval(state.timer);
+        watchedTasks.delete(id);
+        const ok = j.status === 'completed';
+        const replyText = ok
+          ? ('后台 ' + (j.agent || 'Agent') + ' 任务完成：\n' + String(j.reply || '已完成').slice(0, 1800))
+          : ('后台任务' + (j.status === 'cancelled' ? '已取消' : '失败') + '：' + String(j.error || '').slice(0, 400));
+        sendToConvo(cid, {
+          action: 'server.task.finished',
+          data: { id, agent: j.agent || initialAgent || 'agent', ok, status: j.status, task: String(task || '').slice(0, 120), output: replyText }
+        });
+        deliverTaskResult(cid, replyText, { reason: ok ? '后台任务完成' : '后台任务异常结束', taskId: id, agent: j.agent });
+        return;
+      }
+    } catch {}
+    if (Date.now() - state.startedAt > 960000) {
+      clearInterval(state.timer);
+      watchedTasks.delete(id);
+    }
+  };
+  state.timer = setInterval(poll, 2200);
+  watchedTasks.set(id, state);
+}
+
+function scheduleWakeup(convo, delaySec, reason, task) {
+  const cid = safeConvoId(convo);
+  const id = 'wk-' + Date.now().toString(36) + '-' + (++wakeSeq);
+  const timer = setTimeout(async () => {
+    scheduledWakeups.delete(id);
+    if (task && process.env.VOICE_AGENT_URL) {
+      try {
+        const r = await withTimeout(fetch(process.env.VOICE_AGENT_URL + '/agent-task', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task, agent: 'auto', convo: cid })
+        }), 15000, 'va wakeup start timeout');
+        const j = await r.json();
+        if (j.ok && j.id) {
+          sendToConvo(cid, { action: 'server.task.started', data: { id: j.id, agent: j.agent, task } });
+          watchRemoteAgentTask(j.id, cid, task, j.agent);
+          return;
+        }
+      } catch {}
+    }
+    deliverTaskResult(cid, '定时提醒（' + reason + '）时间到了！', { reason: '定时提醒：' + reason, taskId: id });
+  }, delaySec * 1000);
+  scheduledWakeups.set(id, { timer, convo: cid, reason });
+  return id;
+}
+
 // 🔴 刷新不掉线：浏览器页面刷新时旧 WS 会瞬间断开再重连（同一浏览器/同一会话）。
 // 把刚断开的 MOSS 上游会话按 token 暂留几秒，同 token 新连接进来就复用它——AI 侧对话不中断。
 const reusedSessions = new Map(); // token -> MossSession
@@ -1114,22 +1306,91 @@ function takePendingResult(convo) {
   pendingResults.delete(convo);
   return arr.join('\n\n');
 }
-function deliverTaskResult(convo, text) {
-  const targets = [...activeSessions].filter(s => s.convoId === convo && s.alive);
+function deliverTaskResult(convo, text, meta = {}) {
+  const cid = safeConvoId(convo);
+  const targets = [...activeSessions].filter(s => s.convoId === cid && s.alive && s.browser && s.browser.readyState === WebSocket.OPEN);
   if (targets.length) {
     for (const s of targets) { s.resultCtx = text; s.pushInstructions().catch(() => {}); speakTyped(s, '后台任务完工了，看下结果'); }
     return 'pushed';
   }
-  const arr = pendingResults.get(convo) || [];
+  const arr = pendingResults.get(cid) || [];
   arr.push(text);
-  pendingResults.set(convo, arr.slice(-3));
-  return 'stored';
+  pendingResults.set(cid, arr.slice(-3));
+  const woke = sendCtrl(cid, {
+    action: 'server.wakeup',
+    data: {
+      reason: meta.reason || '后台任务完成',
+      text,
+      taskId: meta.taskId || '',
+      agent: meta.agent || '',
+      autoSpeak: true,
+    }
+  });
+  return woke ? 'woke' : 'stored';
 }
 
 // ---------------- http + ws ----------------
 const server = http.createServer((req, res) => {
   const p = (req.url || '/').split('?')[0];
   if (p === '/healthz') { res.writeHead(200); res.end('ok'); return; }
+  // 会话录音列表 + 播放（老大要在网页上直接回听）
+  if (p === '/rec-list') {
+    let files = [];
+    try {
+      const dir = path.join(DATA_DIR, 'rec');
+      files = fs.readdirSync(dir).filter(f => /\.(webm|ogg|wav|m4a)$/i.test(f))
+        .map(f => { const st = fs.statSync(path.join(dir, f)); return { f, mtime: st.mtimeMs, kb: Math.round(st.size / 1024) }; })
+        .sort((a, b) => b.mtime - a.mtime).slice(0, 40);
+    } catch {}
+    const rows = files.map(x => `<li><a href="/rec-file/${encodeURIComponent(x.f)}">${x.f}</a> <span>${x.kb} KB</span></li>`).join('');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(`<!doctype html><meta charset="utf-8"><title>会话录音</title>
+<body style="background:#0f1117;color:#e6e9f0;font:14px/1.7 -apple-system,'Microsoft YaHei',sans-serif;padding:20px">
+<h3 style="margin:0 0 12px">会话录音（最新在前，共 ${files.length} 条）</h3>
+<ul style="line-height:2">${rows || '<li style="color:#8b93a7">还没有录音</li>'}</ul></body>`);
+    return;
+  }
+  if (p.startsWith('/rec-file/')) {
+    const name = decodeURIComponent(p.slice('/rec-file/'.length)).replace(/[^a-zA-Z0-9._-]/g, '');
+    const fp = path.join(DATA_DIR, 'rec', name);
+    if (!fp.startsWith(path.join(DATA_DIR, 'rec')) || !fs.existsSync(fp)) { res.writeHead(404); return res.end('not found'); }
+    const st = fs.statSync(fp);
+    res.writeHead(200, { 'Content-Type': name.endsWith('.wav') ? 'audio/wav' : 'audio/webm', 'Content-Length': String(st.size), 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
+    fs.createReadStream(fp).pipe(res);
+    return;
+  }
+  // 🔴 会话录音回收（2026-12-08 老大要求：网页上听到什么就录什么，方便回放定位卡顿）
+  // 页面用 MediaRecorder 录"实际播出来的声音"（webm/opus），这里落到 data/rec/ 下。
+  if (p === '/rec' && req.method === 'POST') {
+    const u = new URL(req.url, 'http://localhost');
+    const convo = safeConvoId(u.searchParams.get('convo') || 'party');
+    const id = String(u.searchParams.get('id') || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+    const dir = path.join(DATA_DIR, 'rec');
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const chunks = [];
+      let size = 0;
+      req.on('data', c => { size += c.length; if (size > 200 * 1024 * 1024) { req.destroy(); return; } chunks.push(c); });
+      req.on('end', () => {
+        try {
+          const body = Buffer.concat(chunks);
+          if (!body.length) { res.writeHead(400); return res.end(JSON.stringify({ ok: false, error: 'empty' })); }
+          // 按扩展名判断容器（页面传 ?ext=webm|ogg）
+          const ext = (u.searchParams.get('ext') || 'webm').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'webm';
+          const file = path.join(dir, `${convo}-${new Date().toISOString().replace(/[:.]/g, '-')}-${id}.${ext}`);
+          fs.writeFileSync(file, body);
+          console.log(`[rec] 收到录音 ${file} ${(body.length / 1024).toFixed(0)}KB`);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, file: path.basename(file), bytes: body.length }));
+        } catch (e) {
+          res.writeHead(500); res.end(JSON.stringify({ ok: false, error: String(e.message).slice(0, 200) }));
+        }
+      });
+    } catch (e) {
+      res.writeHead(500); res.end(JSON.stringify({ ok: false, error: String(e.message).slice(0, 200) }));
+    }
+    return;
+  }
   if (p === '/history') {
     const u = new URL(req.url, 'http://localhost');
     const convo = safeConvoId(u.searchParams.get('id'));
@@ -1269,7 +1530,35 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(fp).pipe(res);
 });
 
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
+const wssCtrl = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+server.on('upgrade', (req, socket, head) => {
+  const p = (req.url || '/').split('?')[0];
+  if (p === '/ws') wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  else if (p === '/ws-ctrl') wssCtrl.handleUpgrade(req, socket, head, ws => wssCtrl.emit('connection', ws, req));
+  else socket.destroy();
+});
+wssCtrl.on('connection', (ws, req) => {
+  let convo = 'default';
+  try { convo = safeConvoId(new URL(req.url, 'http://localhost').searchParams.get('convo')); } catch {}
+  let set = ctrlSockets.get(convo);
+  if (!set) { set = new Set(); ctrlSockets.set(convo, set); }
+  set.add(ws);
+  const pend = pendingResults.get(convo);
+  if (pend && pend.length) {
+    try { ws.send(JSON.stringify({ action: 'server.wakeup', data: { reason: '有未播报的后台结果', text: pend.join('\n\n'), autoSpeak: false } })); } catch {}
+  }
+  ws.on('message', raw => {
+    try {
+      const m = JSON.parse(raw.toString());
+      if (m.action === 'client.ping') ws.send(JSON.stringify({ action: 'server.pong' }));
+    } catch {}
+  });
+  ws.on('close', () => {
+    const s = ctrlSockets.get(convo);
+    if (s) { s.delete(ws); if (!s.size) ctrlSockets.delete(convo); }
+  });
+});
 const activeSessions = new Set();
 wss.on('connection', (browser, req) => {
   console.log(`[conn] browser connected`);
@@ -1317,6 +1606,7 @@ wss.on('connection', (browser, req) => {
   browser.on('close', () => {
     console.log('[conn] browser closed');
     activeSessions.delete(s);
+    if (s.sleepingOut) { s.close(); return; }
       // 有 token 且上游还活着 → 不立刻杀 MOSS 会话，暂留几秒等刷新回来的重连
       if (s.token && s.alive && s.up.readyState === WebSocket.OPEN) {
         reusedSessions.set(s.token, s);
