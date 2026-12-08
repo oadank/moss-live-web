@@ -1,0 +1,4 @@
+label,chunk_id,offset_in_chunk_samples,chunk_samples,offset_ms,approx_sec
+burst-2p760,33,2649,4800,55.2,2.76
+burst-12p885,149,3849,4800,80.2,12.885
+burst-22p210,256,1296,2400,27.0,22.21
