@@ -516,6 +516,9 @@ function schedulePlayback(){
     const dur = f.length / 48000;
     src.start(start);
     const rec = { src, end: start + dur, cid: c.cid, run: c.run, turn: c.turn, done: false };
+    if (window.__pcmOn && c.cid){
+      for (let i = window.__pcmLog.length - 1; i >= 0; i--){ if (window.__pcmLog[i].cid === c.cid && !window.__pcmLog[i].playAt){ window.__pcmLog[i].playAt = start; break; } }
+    }
     spkLive.push(rec);
     spkNextStart = rec.end;
     src.onended = () => { rec.done = true; };
@@ -537,6 +540,64 @@ function spkTick(){
   backSec = spkLive.length ? Math.max(0, spkLive[spkLive.length-1].end - now) : 0;
 }
 
+// 🔴🔴 下行 PCM 取证（2026-12-08 给 MOSS 官方定位爆音用）：
+// 官方要求"爆音点附近、送入播放器前的原始下行 PCM + 对应 chunk_id"。
+// 只在 window.__pcmOn 打开时录，按块存原始 Int16 样本，不参与播放，不改任何音色。
+// 用法（控制台）：__pcmStart('故事40秒') → 讲完 → __pcmDump() 出报告
+window.__pcmLog = [];
+window.__pcmOn = false;
+window.__pcmMark = '';
+window.__pcmStart = (mark) => { window.__pcmLog = []; window.__pcmOn = true; window.__pcmMark = String(mark || ''); window.__pcmT0 = (pctx ? pctx.currentTime : 0); return 'recording'; };
+window.__pcmStop = () => { window.__pcmOn = false; return window.__pcmLog.length; };
+// 找相邻样本强跳变：同一块内 + 跨块接缝都查
+window.__pcmScan = (jumpThreshold) => {
+  const th = jumpThreshold || 0.35;
+  const log = window.__pcmLog, hits = [];
+  for (let ci = 0; ci < log.length; ci++){
+    const c = log[ci], a = c.s;
+    for (let i = 1; i < a.length; i++){
+      const d = Math.abs(a[i] - a[i-1]) / 32768;
+      if (d > th) hits.push({ cid: c.cid, run: c.run, atMs: Math.round(c.playAt * 1000), offsetInChunk: i, d: +d.toFixed(3), prev: a[i-1], cur: a[i] });
+    }
+    if (ci > 0){
+      const prevC = log[ci-1], pa = prevC.s;
+      const d = Math.abs(a[0] - pa[pa.length-1]) / 32768;
+      if (d > th) hits.push({ cid: c.cid, run: c.run, atMs: Math.round(c.playAt * 1000), seam: true, fromCid: prevC.cid, d: +d.toFixed(3), prev: pa[pa.length-1], cur: a[0] });
+    }
+  }
+  return hits;
+};
+// 导出某块附近的原始样本（base64 of Int16LE），默认取命中点前后各 240 样本
+window.__pcmDump = (opts) => {
+  const o = opts || {};
+  const log = window.__pcmLog;
+  const report = { mark: window.__pcmMark, chunks: log.length, totalMs: Math.round(log.reduce((s,c)=>s+c.s.length,0)/48), totalSamples: log.reduce((s,c)=>s+c.s.length,0) };
+  if (o.cid){
+    const c = log.find(x => x.cid === o.cid);
+    if (!c) return { ...report, error: 'chunk not found: ' + o.cid };
+    const from = Math.max(0, (o.from || 0)), to = Math.min(c.s.length, o.to || c.s.length);
+    const slice = c.s.slice(from, to);
+    report.chunk = { cid: c.cid, run: c.run, startMs: Math.round(c.recvAt), playAtMs: Math.round(c.playAt*1000), samples: c.s.length, durMs: +(c.s.length/48).toFixed(1) };
+    report.slice = { from, to, base64: int16ToBase64(slice) };
+    return report;
+  }
+  return report;
+};
+function int16ToBase64(i16){
+  const u8 = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength);
+  let bin = '';
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+}
+// 块清单（给官方对时间轴用）：cid / 收到时刻 / 排程起播时刻 / 样本数
+// 块清单：所有时刻都取 AudioContext.currentTime，同一时间轴，t=0 是 __pcmStart 那一刻
+window.__pcmList = () => window.__pcmLog.map(c => ({
+  cid: c.cid, run: c.run,
+  recvAtS: +(c.recvAt - (window.__pcmT0 || 0)).toFixed(3),
+  playAtS: +(c.playAt - (window.__pcmT0 || 0)).toFixed(3),
+  samples: c.s.length, durMs: +(c.s.length/48).toFixed(1)
+}));
+
 function onAudioFrame(ab){
   recvRaw++;
   if (!pctx || !spkGain) { dropped++; return; }
@@ -550,7 +611,9 @@ function onAudioFrame(ab){
   if (Date.now() < mutedUntil) return;
   framesRx++;
   if (pctx.state === 'suspended') pctx.resume().catch(() => {});
-  spkQueue.push({ pcm: new Int16Array(ab), cid: pendCid, run: pendRun, turn: pendTurn });
+  const pcmCopy = new Int16Array(ab);
+  if (window.__pcmOn) window.__pcmLog.push({ s: pcmCopy.slice(), cid: pendCid, run: pendRun, turn: pendTurn, recvAt: (pctx ? pctx.currentTime : 0), playAt: 0 });
+  spkQueue.push({ pcm: pcmCopy, cid: pendCid, run: pendRun, turn: pendTurn });
   pendCid = null; pendRun = ''; pendTurn = '';
   schedulePlayback();
 }
@@ -1112,7 +1175,7 @@ function ribbons(){
   setTimeout(() => { c.innerHTML = ''; }, 5200);
 }
 // ===== 特效音效（纯 WebAudio 合成，不下载音频文件、不花钱、可离线）=====
-const BUILD = '20261208-seoul-fix';
+const BUILD = '20261208-seoul-fix3';
 let sfxCtx = null;
 function sfxInit(){
   try {
