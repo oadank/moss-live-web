@@ -203,7 +203,8 @@
     let backSec = 0;
     // 🔴 自动录音（老大 2026-12-08 要求）：连接即录，录的是"实际播出来的声音"，
     // 走 MediaStreamDestination 从 outGain 取流，等价于耳朵听到的内容，不做任何额外加工。
-    let recDest = null, recMedia = null, recChunks = [], recStartedAt = 0, recUploaded = 0;
+    let recDest = null, recMedia = null, recChunks = [], recStartedAt = 0;
+    let recMix = null, recMicSrc = null, recMicGain = null; // 录音混音链路（下行 + 麦克风）
     let gaps = 0;
     let micSent = 0;
     let framesRx = 0;
@@ -292,10 +293,26 @@
       lpFilter.connect(analyser);
       analyser.connect(outGain);
       outGain.connect(pctx.destination);
-      // 录音分支：从 outGain 再分一路给 MediaRecorder（不影响正常出声）
+      // 录音分支：把「AI 播出来的声音」和「你的麦克风」混成一路再录（不影响正常出声）
+      // 🔴 只录下行会听不到用户自己说话，分不清是 AI 被切还是用户停顿（2026-12-08 实测踩坑）
       try {
         recDest = pctx.createMediaStreamDestination();
-        outGain.connect(recDest);
+        // 🎧 分轨录制：左声道 = AI 实际播出来的声音，右声道 = 你的麦克风
+        // 这样回放时能一眼看出"AI 被切"还是"用户没说话"，也是判断回声/抢话的直接证据。
+        recMix = pctx.createChannelMerger(2);
+        recMix.connect(recDest);
+        outGain.connect(recMix, 0, 0);            // 左：下行（含 10.5k 滤波后的实际输出）
+        if (micStream) {
+          try {
+            // 麦克风流来自另一个 AudioContext(actx)，跨 context 不能连节点；
+            // 用 pctx 重新建一个 source（同一 MediaStream 可以多次被不同 context 引用）
+            recMicSrc = pctx.createMediaStreamSource(micStream);
+            recMicGain = pctx.createGain();
+            recMicGain.gain.value = 0.9;
+            recMicSrc.connect(recMicGain);
+            recMicGain.connect(recMix, 0, 1);   // 右：上行（你说话）
+          } catch (e) { if (opts.onLog) opts.onLog('麦克风接入录音失败: ' + e.message); }
+        }
         recChunks = [];
         recMedia = new MediaRecorder(recDest.stream, { mimeType: MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '' });
         recMedia.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
@@ -493,7 +510,7 @@
       spkTimer = null;
       cancelPlayback(null);
       if (micNode) { try { micNode.port.onmessage = null; } catch {} }
-      for (const n of [micSource, micNode, micSink, spkGain, lpFilter, analyser, outGain]) {
+      for (const n of [micSource, micNode, micSink, spkGain, lpFilter, analyser, outGain, recMix, recMicSrc, recMicGain]) {
         try { n && n.disconnect(); } catch {}
       }
       try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
@@ -502,6 +519,7 @@
       micStream = null; actx = null; pctx = null; analyser = null;
       spkGain = null; lpFilter = null; outGain = null;
       micSource = null; micNode = null; micSink = null;
+      recMix = null; recMicSrc = null; recMicGain = null; recDest = null;
       framer = null; nextInputFrame = null;
     }
 
